@@ -1,0 +1,41 @@
+# UTF-8
+#
+# Windows Version Resource für WhisperFlow.exe
+# Eingebettet via PyInstaller: version_file='version.txt' im EXE()-Block.
+#
+# Sichtbar in: Task-Manager → Details, Datei-Eigenschaften → Details.
+#
+# Versionsformat: (Major, Minor, Patch, Build)
+
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(1, 0, 0, 0),
+    prodvers=(1, 0, 0, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,          # VOS_NT_WINDOWS32
+    fileType=0x1,        # VFT_APP
+    subtype=0x0,
+    date=(0, 0),
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '040704B0',    # Sprach-ID 0x0407 = Deutsch (Deutschland), Codepage 1200 = Unicode
+          [
+            StringStruct('CompanyName',      'Silicant'),
+            StringStruct('FileDescription',  'Silicant \u2013 Offline-Spracheingabe'),
+            StringStruct('FileVersion',      '1.0.0.0'),
+            StringStruct('InternalName',     'Silicant'),
+            StringStruct('LegalCopyright',   '\u00a9 2025 Noah Knoss. Alle Rechte vorbehalten.'),
+            StringStruct('OriginalFilename', 'Silicant.exe'),
+            StringStruct('ProductName',      'Silicant'),
+            StringStruct('ProductVersion',   '1.0.0'),
+          ]
+        ),
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [0x0407, 1200])])
+  ]
+)

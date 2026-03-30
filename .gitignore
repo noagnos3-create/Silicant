@@ -1,0 +1,31 @@
+# Build output
+dist/
+build/
+
+# PyInstaller
+*.spec.bak
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Model files (large binaries – stored separately outside OneDrive)
+Modell faster wispr medium int8/
+Modell faster wispr small int8/
+
+# User config (machine-specific, contains benchmark results)
+silicant_config.json
+
+# Session logs
+logs/
+
+# Stale backup file
+audio_recorder (2).py
+
+# Claude Code IDE files
+.claude/
+
+# Windows
+Thumbs.db
+desktop.ini

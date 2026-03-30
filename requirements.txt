@@ -1,0 +1,19 @@
+# Runtime dependencies
+Pillow>=10.0.0
+faster-whisper==1.2.1
+ctranslate2==4.7.1
+sounddevice==0.5.5
+pynput==1.8.1
+numpy==2.3.5
+tokenizers==0.22.2
+huggingface_hub==1.5.0
+
+# CUDA-Bibliotheken für GPU-Unterstützung (ohne System-Installation)
+# ctranslate2 benötigt cublas64_12.dll — diese Pakete liefern sie direkt über pip.
+# Kunden müssen kein CUDA Toolkit installieren; build.bat kopiert die DLLs in dist\.
+nvidia-cuda-runtime-cu12
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
+
+# Build dependency (nur für EXE-Erstellung, nicht zur Laufzeit erforderlich)
+pyinstaller==6.11.1
