@@ -100,7 +100,7 @@ class Transcriber:
         Called whenever the processing status changes
         (``idle`` / ``processing`` / ``loading``).
     language : str
-        Language code for recognition (default ``"de"`` for German).
+        Language code for recognition (e.g. ``"de"``, ``"en"``).
     model_size : str
         Whisper model size to load (default ``"medium"``).
     """

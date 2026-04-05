@@ -1,6 +1,6 @@
 # UTF-8
 #
-# Windows Version Resource für WhisperFlow.exe
+# Windows Version Resource für Silicant.exe
 # Eingebettet via PyInstaller: version_file='version.txt' im EXE()-Block.
 #
 # Sichtbar in: Task-Manager → Details, Datei-Eigenschaften → Details.

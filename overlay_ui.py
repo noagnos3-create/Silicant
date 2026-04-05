@@ -27,6 +27,9 @@ import winreg
 from io import BytesIO
 from pathlib import Path
 
+import numpy as np
+import sounddevice as sd
+
 from PIL import Image, ImageDraw
 
 from logger import get_logger
@@ -111,6 +114,20 @@ TOGGLE_PAD     = 2    # margin between knob edge and track edge
 MENU_PAD_H     = 10   # horizontal outer padding
 MENU_LABEL_GAP = 6    # gap between text label and track edge
 MENU_DIV_GAP   = 8    # gap on each side of the vertical divider
+MENU_LANG_ROW_H = WIN_NOTIF_HEIGHT  # height of the language selection row
+LANG_PILL_RADIUS = 16              # corner radius for the square language pill
+
+# Available languages (ISO code, display name in German)
+LANGUAGES = [
+    ("de", "Deutsch"),
+    ("en", "Englisch"),
+    ("fr", "Französisch"),
+    ("it", "Italienisch"),
+    ("es", "Spanisch"),
+    ("pt", "Portugiesisch"),
+    ("nl", "Niederländisch"),
+    ("pl", "Polnisch"),
+]
 
 
 def _get_work_area() -> tuple[int, int, int, int]:
@@ -152,7 +169,10 @@ class OverlayUI:
     Pill-shaped, semi-transparent always-on-top overlay for Silicant.
     """
 
-    def __init__(self, on_quit=None, on_model_change=None, initial_model="medium"):
+    def __init__(self, on_quit=None, on_model_change=None, on_language_change=None,
+                 on_sound_toggle=None,
+                 initial_model="medium", initial_language="de",
+                 initial_sounds_enabled=True):
         # ── Auto-detect Windows Dark / Light mode ────────────────────
         self._is_dark = _detect_dark_mode()
         self._theme = THEME_DARK if self._is_dark else THEME_LIGHT
@@ -162,6 +182,9 @@ class OverlayUI:
 
         self._on_quit = on_quit
         self._on_model_change = on_model_change
+        self._on_language_change = on_language_change
+        self._on_sound_toggle = on_sound_toggle
+        self._click_sounds_enabled = initial_sounds_enabled
 
         # Audio smoothing
         self._volume = 0.0
@@ -280,11 +303,24 @@ class OverlayUI:
             self._menu_visible     = False
             self._menu_hovered_btn = False
             self._menu_hovered_zone  = None
-            self._menu_pos_x = 0.0   # animierte Position (folgt anchor mit Verzögerung)
-            self._menu_pos_y = 0.0     # 'small' | 'medium' | 'beenden' | None
-            self._menu_hover_small   = 0.0      # smooth 0..1 für Label-Scale
+            self._menu_pos_x = 0.0
+            self._menu_pos_y = 0.0
+            self._menu_hover_small   = 0.0
             self._menu_hover_medium  = 0.0
             self._menu_hover_beenden = 0.0
+
+            # Language selection state
+            _lang_codes = [code for code, _ in LANGUAGES]
+            self._lang_idx = _lang_codes.index(initial_language) if initial_language in _lang_codes else 0
+
+            # Language slide animation
+            self._lang_anim_start     = -999.0
+            self._lang_anim_dir       = 1
+            self._lang_anim_prev_code = ""
+            self._lang_anim_dur       = 0.14   # two phases × 0.07 s each — snappy
+
+            # Language pill state
+            self._lang_visible      = False
 
             # Toggle state
             self._toggle_target         = 1 if initial_model == "medium" else 0
@@ -334,6 +370,31 @@ class OverlayUI:
             self._menu_canvas.bind("<B1-Motion>",       self._on_menu_drag)
             self._menu_canvas.bind("<ButtonRelease-1>", self._on_menu_release)
             self._menu_canvas.bind("<MouseWheel>",      self._on_menu_scroll)
+
+            # ── Language Pill (separate pill to the left of the main bar) ──
+            self._lang_pill_h = WIN_NOTIF_HEIGHT
+            self._lang_pill_w = self._lang_pill_h  # square
+
+            self._lang_win = tk.Toplevel(self.root)
+            self._lang_win.overrideredirect(True)
+            self._lang_win.attributes("-topmost", True)
+            self._lang_win.configure(bg=transparent)
+            self._lang_win.wm_attributes("-transparentcolor", transparent)
+            self._lang_win.attributes("-alpha", 0.0)
+            self._lang_win.withdraw()
+
+            self._lang_canvas = tk.Canvas(
+                self._lang_win,
+                width=self._lang_pill_w,
+                height=self._lang_pill_h,
+                bg=transparent,
+                highlightthickness=0,
+            )
+            self._lang_canvas.pack(fill="both", expand=True)
+            self._lang_canvas.bind("<Motion>",          self._on_lang_motion)
+            self._lang_canvas.bind("<Leave>",           self._on_lang_leave)
+            self._lang_canvas.bind("<ButtonRelease-1>", self._on_lang_click)
+            self._lang_canvas.bind("<MouseWheel>",      self._on_lang_scroll)
 
             # ── Toggle images (PIL antialiased) ─────────────────────
             self._toggle_img_on    = None
@@ -534,9 +595,14 @@ class OverlayUI:
         self._apply_geometry(int(self._current_width))
 
     def _on_release(self, event):
-        # Close context menu on left-click without toggling minimize
+        # When menu is open: mic click toggles sounds, anything else closes the menu
         if self._menu_visible:
-            self._hide_context_menu()
+            if not getattr(self, '_dragged', False) and self._is_mic_hit(event.x, event.y):
+                self._click_sounds_enabled = not self._click_sounds_enabled
+                if self._on_sound_toggle:
+                    self._on_sound_toggle(self._click_sounds_enabled)
+            else:
+                self._hide_context_menu()
             return
 
         # If we didn't drag it, check if it was a short click (tap)
@@ -602,6 +668,13 @@ class OverlayUI:
     def _on_mic_hover_leave(self, _event=None):
         self._mic_hover = False
 
+    def _is_mic_hit(self, x: int, y: int) -> bool:
+        """Returns True if (x, y) is within the microphone icon hit area."""
+        progress = (self._current_width - WIN_WIDTH_MIN) / (WIN_WIDTH_MAX - WIN_WIDTH_MIN)
+        cx = 25 + (22 - 25) * progress
+        cy = self._cy
+        return (cx - 14 <= x <= cx + 14) and (cy - 14 <= y <= cy + 14)
+
     def _draw_microphone(self, t):
         self.canvas.delete("vis_mic")
         # Base X on minimised width so it stays in the circle center when minimized,
@@ -629,6 +702,13 @@ class OverlayUI:
         self.canvas.create_arc(cx - w - 2, cy - h + 3, cx + w + 2, cy + 5, start=180, extent=180, style=tk.ARC, outline=color, width=2, tags="vis_mic")
         self.canvas.create_line(cx, cy + 5, cx, cy + 8, fill=color, width=2, tags="vis_mic")
         self.canvas.create_line(cx - 3, cy + 8, cx + 3, cy + 8, fill=color, width=2, tags="vis_mic")
+
+        # Strikethrough: only when settings menu is open and sounds are disabled
+        if self._menu_visible and not self._click_sounds_enabled:
+            self.canvas.create_line(
+                cx - 8, cy - 9, cx + 8, cy + 9,
+                fill=color, width=2, tags="vis_mic",
+            )
 
     def _draw_visualizer(self, t, is_visible):
         if self._splash_active:
@@ -780,6 +860,18 @@ class OverlayUI:
 
                 try:
                     self._draw_menu_content()
+                except tk.TclError:
+                    pass
+
+            # Language pill (separate window to the left of the main bar)
+            if self._lang_visible:
+                lx = self._anchor_x - WIN_WIDTH_MAX - 8 - self._lang_pill_w
+                ly = self._anchor_y + (WIN_HEIGHT - self._lang_pill_h) // 2
+                try:
+                    self._lang_win.geometry(
+                        f"{self._lang_pill_w}x{self._lang_pill_h}+{lx}+{ly}"
+                    )
+                    self._draw_lang_pill()
                 except tk.TclError:
                     pass
 
@@ -973,6 +1065,7 @@ class OverlayUI:
             self._draw_menu_content()
         except tk.TclError:
             pass
+        self._show_lang_pill()
 
     def _hide_context_menu(self):
         """Hide the context menu pill."""
@@ -982,6 +1075,7 @@ class OverlayUI:
             pass
         self._menu_visible = False
         self._menu_hovered_btn = False
+        self._hide_lang_pill()
 
     def _on_menu_motion(self, event):
         if event.x > self._menu_divider_x:
@@ -1051,6 +1145,113 @@ class OverlayUI:
             self._hide_context_menu()
             self._quit_action()
 
+    # ── Language Pill ────────────────────────────────────────────────
+    def _show_lang_pill(self):
+        lx = self._anchor_x - WIN_WIDTH_MAX - 8 - self._lang_pill_w
+        ly = self._anchor_y + (WIN_HEIGHT - self._lang_pill_h) // 2
+        try:
+            self._lang_win.geometry(f"{self._lang_pill_w}x{self._lang_pill_h}+{lx}+{ly}")
+            self._lang_win.deiconify()
+            self._lang_win.lift()
+            self._lang_win.attributes("-alpha", self._theme["alpha"])
+            self._lang_visible = True
+            self._draw_lang_pill()
+        except tk.TclError:
+            pass
+
+    def _hide_lang_pill(self):
+        try:
+            self._lang_win.withdraw()
+        except tk.TclError:
+            pass
+        self._lang_visible = False
+
+    def _draw_lang_pill(self):
+        c = self._lang_canvas
+        c.delete("all")
+        w  = self._lang_pill_w
+        h  = self._lang_pill_h
+        cy = h // 2
+        theme = self._theme
+        transparent = theme["transparent"]
+
+        r = LANG_PILL_RADIUS
+        x1, y1, x2, y2 = 1, 1, w - 1, h - 1
+        pts = [
+            x1+r, y1, x2-r, y1, x2, y1,
+            x2, y1+r, x2, y2-r, x2, y2,
+            x2-r, y2, x1+r, y2, x1, y2,
+            x1, y2-r, x1, y1+r, x1, y1,
+        ]
+
+        # 1. Pill background (no border yet)
+        c.create_polygon(pts, fill=theme["bg"], outline="", smooth=True)
+
+        # 2. Abbreviation text — sequential animation: phase 1 old exits, phase 2 new enters
+        lang_code = LANGUAGES[self._lang_idx][0]
+        lang_abbr = lang_code.capitalize()
+        lang_t = min(1.0, (time.time() - self._lang_anim_start) / self._lang_anim_dur)
+        SLIDE  = cy - 3
+        font   = ("Segoe UI", 11)
+
+        if lang_t < 0.5:
+            t2    = lang_t * 2.0
+            ease  = 1.0 - (1.0 - t2) ** 3
+            old_y = cy - int(self._lang_anim_dir * SLIDE * ease)
+            c.create_text(w // 2, old_y,
+                          text=self._lang_anim_prev_code.capitalize(),
+                          fill=theme["text_active"], font=font, anchor="center")
+        elif lang_t < 1.0:
+            t2    = (lang_t - 0.5) * 2.0
+            ease  = 1.0 - (1.0 - t2) ** 3
+            new_y = cy + int(self._lang_anim_dir * SLIDE * (1.0 - ease))
+            c.create_text(w // 2, new_y,
+                          text=lang_abbr,
+                          fill=theme["text_active"], font=font, anchor="center")
+        else:
+            c.create_text(w // 2, cy,
+                          text=lang_abbr,
+                          fill=theme["text_active"], font=font, anchor="center")
+
+        # 3. Transparent masks at top and bottom to clip text overflow
+        c.create_rectangle(0, 0, w, 3, fill=transparent, outline="")
+        c.create_rectangle(0, h - 3, w, h, fill=transparent, outline="")
+
+        # 4. Border drawn last so the masks don't overwrite it
+        c.create_polygon(pts, fill="", outline=theme["border"],
+                         width=BORDER_WIDTH, smooth=True)
+
+    def _on_lang_motion(self, event):
+        pass  # no hover UI without arrows
+
+    def _on_lang_leave(self, event):
+        pass  # no hover UI without arrows
+
+    def _on_lang_click(self, event):
+        if event.x < self._lang_pill_w // 2:
+            self._set_language(self._lang_idx - 1)   # left half = previous
+        else:
+            self._set_language(self._lang_idx + 1)   # right half = next
+
+    def _on_lang_scroll(self, event):
+        if event.delta > 0:
+            self._set_language(self._lang_idx - 1)
+        else:
+            self._set_language(self._lang_idx + 1)
+
+    def _set_language(self, idx: int):
+        new_idx = idx % len(LANGUAGES)
+        if new_idx == self._lang_idx:
+            return
+        n = len(LANGUAGES)
+        diff = (new_idx - self._lang_idx) % n
+        self._lang_anim_dir   = +1 if diff <= n // 2 else -1
+        self._lang_anim_prev_code = LANGUAGES[self._lang_idx][0]
+        self._lang_anim_start = time.time()
+        self._lang_idx = new_idx
+        if self._on_language_change:
+            self._on_language_change(LANGUAGES[new_idx][0])
+
     def _set_model(self, model_size: str):
         new_target = 1 if model_size == "medium" else 0
         if new_target == self._toggle_target:
@@ -1084,6 +1285,7 @@ class OverlayUI:
             self.root.withdraw()
             self._notif_win.withdraw()
             self._menu_win.withdraw()
+            self._lang_win.withdraw()
         except tk.TclError:
             pass
         if self._on_quit:
@@ -1219,9 +1421,57 @@ class OverlayUI:
         if self._menu_visible:
             self._draw_menu_content()
 
+    def set_selected_language(self, language: str):
+        """Update the language display without firing the callback."""
+        lang_codes = [code for code, _ in LANGUAGES]
+        if language in lang_codes:
+            self._lang_idx = lang_codes.index(language)
+
     def update(self):
         self.root.update_idletasks()
         self.root.update()
+
+    # ── Audio feedback ──────────────────────────────────────────────
+    @staticmethod
+    def _make_click(sr: int, duration: float,
+                    noise_decay: float, tone_hz: float, tone_decay: float,
+                    noise_mix: float, seed: int) -> np.ndarray:
+        """Mechanical click = noise snap + tonal body, both with exponential decay."""
+        n   = int(duration * sr)
+        t   = np.linspace(0, duration, n, endpoint=False, dtype=np.float32)
+        rng = np.random.RandomState(seed)
+        snap = rng.randn(n).astype(np.float32) * np.exp(-t * noise_decay)
+        body = np.sin(2 * np.pi * tone_hz * t)  * np.exp(-t * tone_decay)
+        raw  = snap * noise_mix + body * (1.0 - noise_mix)
+        return (raw / np.max(np.abs(raw)) * 0.5).astype(np.float32)
+
+    def play_start_sound(self):
+        """Mechanical click on recording start — 9 ms."""
+        if not self._click_sounds_enabled:
+            return
+        try:
+            signal = self._make_click(
+                sr=44100, duration=0.009,
+                noise_decay=850, tone_hz=1000, tone_decay=420,
+                noise_mix=0.78, seed=1,
+            )
+            sd.play(signal, samplerate=44100)
+        except Exception as e:
+            logger.warning("play_start_sound failed: %s", e)
+
+    def play_stop_sound(self):
+        """Mechanical click on recording stop — 11 ms."""
+        if not self._click_sounds_enabled:
+            return
+        try:
+            signal = self._make_click(
+                sr=44100, duration=0.011,
+                noise_decay=650, tone_hz=700, tone_decay=300,
+                noise_mix=0.72, seed=2,
+            )
+            sd.play(signal, samplerate=44100)
+        except Exception as e:
+            logger.warning("play_stop_sound failed: %s", e)
 
     def destroy(self):
         try:

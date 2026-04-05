@@ -144,13 +144,19 @@ class SilicantApp:
             if device_config.is_first_launch()
             else device_config.get_selected_model()
         )
+        _ui_initial_language = device_config.get_selected_language()
+        _ui_initial_sounds   = device_config.get_click_sounds_enabled()
 
         # UI (must be created first — tkinter root is needed)
         try:
             self.ui = OverlayUI(
                 on_quit=self._user_initiated_quit,
                 on_model_change=self._on_model_change,
+                on_language_change=self._on_language_change,
+                on_sound_toggle=self._on_sound_toggle,
                 initial_model=_ui_initial_model,
+                initial_language=_ui_initial_language,
+                initial_sounds_enabled=_ui_initial_sounds,
             )
         except Exception as e:
             logger.error("Failed to create overlay UI: %s", e, exc_info=True)
@@ -170,7 +176,7 @@ class SilicantApp:
                 on_status=self._on_status,
                 on_error=self._on_transcriber_error,
                 model_size=_ui_initial_model,
-                language="de",
+                language=_ui_initial_language,
             )
         except Exception as e:
             logger.error("Failed to create transcriber: %s", e, exc_info=True)
@@ -252,6 +258,17 @@ class SilicantApp:
             self.ui.update_status(status)
         except Exception as e:
             logger.warning("_on_status error: %s", e)
+
+    def _on_language_change(self, language: str):
+        """Called when the user selects a different language in the overlay UI."""
+        self.transcriber.language = language
+        device_config.save_language_selection(language)
+        logger.info("Language changed to: %s", language)
+
+    def _on_sound_toggle(self, enabled: bool):
+        """Called when the user toggles click sounds via the mic icon in the settings menu."""
+        device_config.save_click_sounds_enabled(enabled)
+        logger.info("Click sounds %s", "enabled" if enabled else "disabled")
 
     def _on_model_change(self, model_size: str):
         """Called when the user flips the model toggle in the overlay UI."""
@@ -410,6 +427,7 @@ class SilicantApp:
                 self.transcriber.transcribe_stream(self._audio_queue)
             )
             logger.info("Recording session started")
+            self.ui.play_start_sound()
 
         except Exception as e:
             logger.error("Failed to start recording: %s", e, exc_info=True)
@@ -417,6 +435,7 @@ class SilicantApp:
     def _stop_recording(self):
         """Stop capturing audio and finalise transcription."""
         try:
+            self.ui.play_stop_sound()
             self.recorder.stop()
             self.ui.set_recording(False)
 

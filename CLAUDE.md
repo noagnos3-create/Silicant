@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Silicant is a Windows-only offline speech-to-text app. It listens for a global hotkey (Shift+Win), records audio, runs it through a locally stored Whisper INT8 model, and injects the transcribed text at the cursor using Win32 SendInput. The UI is a floating pill-shaped overlay built with tkinter.
 
-Language is hardcoded to German (`language="de"` in `transcriber.py`).
+Language defaults to German (`"de"`) and is persisted in `silicant_config.json`. It can be changed at runtime via the overlay settings menu; the new value is saved immediately via `device_config.save_language_selection()`.
 
 ## Commands
 
@@ -53,12 +53,15 @@ main.py (SilicantApp)
 - **CUDA DLL preloading:** `transcriber.py` scans `nvidia/*/bin/*.dll` via ctypes before importing ctranslate2 (workaround for Windows DLL search path issues). `copy_cuda_dlls.py` does the same for the build output.
 - **Model resolution order** (`transcriber.py`): `EXE_DIR/model-{size}/` → `EXE_DIR/model/` → immediate subdirs → recursive scan.
 - **First-launch benchmark** (`transcriber.py:run_speed_benchmark`): Runs 5× inference on 3s of bandlimited noise (300–3400 Hz, via FFT), takes the median RTF. If RTF > 1.3, switches from medium to small model. Result saved to `silicant_config.json`.
-- **`silicant_config.json` location:** In compiled build: `dist\Silicant\_internal\config\silicant_config.json`. In dev: next to the `.py` files. To force a re-benchmark, delete this file.
+- **`silicant_config.json` location:** In compiled build: `dist\Silicant\_internal\config\silicant_config.json`. In dev: next to the `.py` files. To force a re-benchmark, delete this file. Fields: `benchmark_completed` (bool), `selected_model` (`"medium"`/`"small"`), `selected_language` (ISO code, e.g. `"de"`), `click_sounds_enabled` (bool).
 - **Notification kinds** (`overlay_ui.py:show_notification`): `"loading"` (spinner), `"info"` (ℹ), `"error"` (⚠), `"text"` (plain label). Model-loaded confirmations use `kind="text"`.
 - **DPI awareness:** `SetProcessDpiAwareness(2)` called early for correct overlay positioning on HiDPI displays.
 - **Model files** (4 required): `model.bin`, `config.json`, `tokenizer.json`, `vocabulary.txt`. The `config.json` **must be named exactly `config.json`** — the rhasspy/faster-whisper-medium-int8 download ships it as `Config` (no extension), which causes a `[json.exception.type_error.305]` crash in CTranslate2 during inference.
 
 - **`audio_recorder (2).py`** is a stale backup — ignore it; the active file is `audio_recorder.py`.
+- **CUDA model graveyard** (`main.py:_model_graveyard`): ctranslate2's CUDA destructor crashes on Windows if `__del__` is called during normal operation. After a model swap, the old (already VRAM-freed via `unload_model()`) Python object is parked in `_model_graveyard` instead of being set to `None`. This prevents `__del__` from running until Python's own shutdown, when CUDA has already torn down and the call is safe.
+- **`BASE` vs `EXE_DIR`** (`transcriber.py`, `main.py`): `BASE` points to bundled resources inside the EXE (`sys._MEIPASS` when frozen, else the `.py` directory). `EXE_DIR` points to the folder containing the executable — used for external resources like the model folder that are too large to bundle.
+- **Transcription finalization** (`transcriber.py:_transcribe_audio`): A segment is finalized (injected) if ≥0.7 s of silence follows it in the buffer, OR if every word in the segment has ≥95% confidence. At session end (`is_final=True`) all segments are finalized unconditionally. Up to 200 chars of finalized text are kept as `initial_prompt` for the next inference call.
 
 ## Model Locations
 

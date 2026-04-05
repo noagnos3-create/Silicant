@@ -72,6 +72,46 @@ def save_model_selection(model_size: str) -> None:
         logger.error("Failed to save model selection: %s", e)
 
 
+def get_selected_language() -> str:
+    """Return the saved language ISO code. Defaults to 'de'."""
+    try:
+        return _load().get("selected_language", "de")
+    except Exception as e:
+        logger.warning("get_selected_language failed: %s", e)
+        return "de"
+
+
+def save_language_selection(language: str) -> None:
+    """Persist a user-selected language code, preserving all other settings."""
+    try:
+        data = _load()
+        data["selected_language"] = language
+        _save(data)
+        logger.info("Language selection saved: language=%s", language)
+    except Exception as e:
+        logger.error("Failed to save language selection: %s", e)
+
+
+def get_click_sounds_enabled() -> bool:
+    """Return whether click sounds are enabled. Defaults to True."""
+    try:
+        return _load().get("click_sounds_enabled", True)
+    except Exception as e:
+        logger.warning("get_click_sounds_enabled failed: %s", e)
+        return True
+
+
+def save_click_sounds_enabled(enabled: bool) -> None:
+    """Persist the click sounds on/off setting."""
+    try:
+        data = _load()
+        data["click_sounds_enabled"] = enabled
+        _save(data)
+        logger.info("Click sounds saved: %s", enabled)
+    except Exception as e:
+        logger.error("Failed to save click sounds setting: %s", e)
+
+
 # ── Internal helpers ──────────────────────────────────────────────────────────
 
 def _load() -> dict:
