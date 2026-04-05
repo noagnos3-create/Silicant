@@ -26,6 +26,10 @@ audio_recorder (2).py
 # Claude Code IDE files
 .claude/
 
+# Temporary output files
+out.txt
+err.txt
+
 # Windows
 Thumbs.db
 desktop.ini

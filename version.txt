@@ -28,7 +28,7 @@ VSVersionInfo(
             StringStruct('FileDescription',  'Silicant \u2013 Offline-Spracheingabe'),
             StringStruct('FileVersion',      '1.0.0.0'),
             StringStruct('InternalName',     'Silicant'),
-            StringStruct('LegalCopyright',   '\u00a9 2025 Noah Knoss. Alle Rechte vorbehalten.'),
+            StringStruct('LegalCopyright',   '\u00a9 2025 Silicant Contributors'),
             StringStruct('OriginalFilename', 'Silicant.exe'),
             StringStruct('ProductName',      'Silicant'),
             StringStruct('ProductVersion',   '1.0.0'),
