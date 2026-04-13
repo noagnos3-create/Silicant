@@ -8,16 +8,23 @@ Silicant is a Windows desktop overlay that turns your voice into text entirely o
 
 ## Screenshots
 
-| Minimized | Recording | Settings |
-|:---------:|:---------:|:--------:|
-| ![Minimized](docs/screenshot-minimized.png) | ![Recording](docs/screenshot-active.png) | ![Settings](docs/screenshot-settings.png) |
-
 <!--
-TODO: Place the three screenshots into the `docs/` folder with the filenames above:
+TODO: Place the three screenshots into the `docs/` folder with the filenames below:
   • docs/screenshot-minimized.png  – the small mic-only circle
   • docs/screenshot-active.png     – the pill while recording
   • docs/screenshot-settings.png   – the pill with the settings menu open
 -->
+
+<p align="center">
+  <img src="docs/screenshot-settings.png" alt="Settings" height="120">
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshot-active.png" alt="Recording" height="80">
+  &nbsp;&nbsp;&nbsp;
+  <img src="docs/screenshot-minimized.png" alt="Minimized" height="60">
+</p>
+<p align="center">
+  <sub>Settings &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; Recording &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; Minimized</sub>
+</p>
 
 ## Features
 
@@ -140,7 +147,7 @@ Click the Silicant pill to reveal the settings panel:
 ## Built with
 
 | Library | Version | Purpose |
-|---|---|---|
+|:--------|:-------:|:--------|
 | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) | 1.2.1 | Whisper speech-recognition engine |
 | [CTranslate2](https://github.com/OpenNMT/CTranslate2) | 4.7.1 | Low-level transformer inference backend |
 | [sounddevice](https://python-sounddevice.readthedocs.io/) | 0.5.5 | Real-time microphone capture (PortAudio) |
@@ -149,10 +156,12 @@ Click the Silicant pill to reveal the settings panel:
 | [NumPy](https://numpy.org/) | 2.3.5 | Audio buffers & benchmark signal generation |
 | [huggingface_hub](https://github.com/huggingface/huggingface_hub) | 1.5.0 | Model loading helpers |
 | [tokenizers](https://github.com/huggingface/tokenizers) | 0.22.2 | Whisper tokenisation |
-| nvidia-cuda-runtime-cu12 / nvidia-cublas-cu12 / nvidia-cudnn-cu12 | latest | Bundled CUDA runtime (no toolkit install needed) |
+| nvidia-cuda-runtime-cu12 | — | Bundled CUDA runtime (no toolkit install needed) |
+| nvidia-cublas-cu12 | — | Bundled cuBLAS for GPU inference |
+| nvidia-cudnn-cu12 | — | Bundled cuDNN for GPU inference |
 | [PyInstaller](https://pyinstaller.org/) | 6.11.1 | Building the standalone `.exe` |
-| **Tkinter** (Python stdlib) | — | Overlay UI toolkit |
-| **Win32 / ctypes** (Python stdlib) | — | Text injection, DPI awareness, single-instance mutex |
+| Tkinter *(Python stdlib)* | — | Overlay UI toolkit |
+| Win32 / ctypes *(Python stdlib)* | — | Text injection, DPI awareness, single-instance mutex |
 
 ## Project layout
 
