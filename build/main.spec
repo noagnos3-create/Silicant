@@ -33,7 +33,7 @@ datas_np,     binaries_np,     hiddenimports_np     = collect_all('numpy')
 datas_pil,    binaries_pil,    hiddenimports_pil    = collect_all('PIL')
 
 a = Analysis(
-    ['main.py'],
+    ['../src/main.py'],
     pathex=[],
     binaries=binaries_fw + binaries_ct2 + binaries_pynput + binaries_sd + binaries_np + binaries_pil,
     datas=datas_fw + datas_ct2 + datas_pynput + datas_sd + datas_np + datas_pil,
@@ -70,7 +70,7 @@ exe = EXE(
     [],
     exclude_binaries=True,
     name='Silicant',
-    icon='Logo-Silicant-dark-mode.ico',
+    icon='../assets/Logo-Silicant-dark-mode.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -81,7 +81,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    version='version.txt',   # Windows VERSIONINFO: Produktname, Hersteller, Version
+    version='../version.txt',   # Windows VERSIONINFO: Produktname, Hersteller, Version
 )
 
 coll = COLLECT(
