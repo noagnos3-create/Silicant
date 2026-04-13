@@ -15,9 +15,9 @@ TODO: Place the three screenshots into the `docs/` folder with the filenames bel
   • docs/screenshot-settings.png   – the pill with the settings menu open
 -->
 
-| Settings | Recording | Minimized |
+| Minimized | Recording | Setting |
 |:--------:|:---------:|:---------:|
-| ![Settings](docs/screenshot-settings.png) | ![Recording](docs/screenshot-active.png) | ![Minimized](docs/screenshot-minimized.png) |
+| <img width="68" height="69" alt="image" src="https://github.com/user-attachments/assets/c386a4df-fabd-44e7-b405-eab2fa1b7662" /> | <img width="191" height="67" alt="image" src="https://github.com/user-attachments/assets/1d705b13-65da-4b69-a1e1-68cc36f37f43" /> | <img width="240" height="117" alt="image" src="https://github.com/user-attachments/assets/0bdb33ba-d3ba-4e50-be3f-7e31d32c618c" /> |
 
 ## Features
 
