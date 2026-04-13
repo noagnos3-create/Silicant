@@ -179,5 +179,4 @@ silicant/
 
 ## License
 
-<!-- TODO: Confirm license choice and add a LICENSE file at the repo root. -->
-Silicant is released under the **MIT License**. See [LICENSE](LICENSE) for the full text.
+Licensed under GPLv3, see LICENSE for details.
