@@ -17,7 +17,7 @@ TODO: Place the three screenshots into the `docs/` folder with the filenames bel
 
 | Minimized | Recording | Setting |
 |:--------:|:---------:|:---------:|
-| <img width="68" height="69" alt="image" src="https://github.com/user-attachments/assets/c386a4df-fabd-44e7-b405-eab2fa1b7662" /> | <img width="191" height="67" alt="image" src="https://github.com/user-attachments/assets/1d705b13-65da-4b69-a1e1-68cc36f37f43" /> | <img width="240" height="117" alt="image" src="https://github.com/user-attachments/assets/0bdb33ba-d3ba-4e50-be3f-7e31d32c618c" /> |
+| <img width="60" height="61" alt="image" src="https://github.com/user-attachments/assets/4104d12e-f0f9-457f-917b-86b18fb6cfe7" /> | <img width="188" height="64" alt="image" src="https://github.com/user-attachments/assets/f7124ee3-3a39-4bb2-bca7-2e359aa31ede" /> | <img width="231" height="115" alt="image" src="https://github.com/user-attachments/assets/d20207b3-48bb-4e0f-87e4-7e8ab52c9973" /> |
 
 ## Features
 
@@ -126,7 +126,7 @@ The build scripts in `build/` use PyInstaller + `main.spec` to produce `dist/Sil
 3. Press `Shift` + `Win`:
    - **Hold** both keys while speaking; release to stop.
    - Or **tap** them quickly to start, and tap again to stop (hands-free).
-4. The recognised text is typed into the focused application as you speak, with partial corrections applied live.
+4. The recognised text is typed into the focused application as you speak.
 
 ### Settings overlay
 
