@@ -1,38 +1,26 @@
 # Silicant
 
-<!-- TODO: Replace this placeholder with your own tagline. -->
 > **Offline speech-to-text for Windows.** Hold a hotkey, speak, and the recognised text is typed directly into whichever application has focus. Fully local, no cloud, no telemetry.
 
-<!-- TODO: Replace this longer description. -->
 Silicant is a Windows desktop overlay that turns your voice into text entirely on-device using OpenAI's Whisper models via [faster-whisper](https://github.com/SYSTRAN/faster-whisper). Press a global hotkey, dictate, and the transcription is injected at your cursor in any app: browsers, Word, chat clients, IDEs, terminals.
 
 ## Screenshots
 
-<!--
-TODO: Place the three screenshots into the `docs/` folder with the filenames below:
-  • docs/screenshot-minimized.png  – the small mic-only circle
-  • docs/screenshot-active.png     – the pill while recording
-  • docs/screenshot-settings.png   – the pill with the settings menu open
--->
-
-| Minimized | Recording | Setting |
-|:--------:|:---------:|:---------:|
-| <img width="60" height="61" alt="image" src="https://github.com/user-attachments/assets/4104d12e-f0f9-457f-917b-86b18fb6cfe7" /> | <img width="188" height="64" alt="image" src="https://github.com/user-attachments/assets/f7124ee3-3a39-4bb2-bca7-2e359aa31ede" /> | <img width="231" height="115" alt="image" src="https://github.com/user-attachments/assets/d20207b3-48bb-4e0f-87e4-7e8ab52c9973" /> |
+| Minimized | Recording | Settings |
+|:---------:|:---------:|:--------:|
+| ![Small square with a microphone](docs/screenshot-minimized.png) | ![Bar with moving voice display](docs/screenshot-recording.png) | ![Bar with language and off button above it](docs/screenshot-settings.png) |
 
 ## Features
 
 ### Speech recognition
-- **Fully offline.** Audio never leaves your machine. No cloud API, no telemetry, no account.
+- **Fully offline.** Audio never leaves your machine. No cloud API, no telemetry, no account. (The recognised text is kept in local log files, see [Privacy](#privacy).)
 - **Streaming transcription.** Inference runs every 1.5 s on a rolling audio buffer, yielding near-real-time output instead of waiting for you to finish speaking.
-- **Smart finalisation.** A segment is considered "final" either when it is followed by >= 700 ms of trailing silence or when every word in it has >= 95 % confidence, minimising both latency and visible corrections.
-- **Context-aware prompting.** The last 200 characters of previously recognised text are fed back to Whisper as an `initial_prompt`, improving accuracy on follow-up chunks.
+- **Smart finalisation.** A segment is considered "final" when it is followed by >= 700 ms of silence. For a complete sentence in which every word has >= 95 % confidence, 300 ms are enough, so that its text appears sooner.
+- **Protection against made-up text.** Whisper tends to invent sentences for breaths, noises and cut-off syllables ("Untertitelung des ZDF"). Silicant cuts the audio only in pauses and drops text that nobody could have said in the time available or that the model itself does not believe.
 - **Faster-whisper / CTranslate2** backend with INT8 quantisation to keep VRAM and CPU footprint low.
 - **CUDA GPU acceleration** with automatic CPU fallback. The bundled `nvidia-cublas-cu12`, `nvidia-cuda-runtime-cu12`, and `nvidia-cudnn-cu12` pip packages ship the required runtime DLLs; **no separate CUDA toolkit installation is needed**.
 - **CUDA inference verification** on startup. After loading, Silicant runs a tiny silent inference to confirm that `cublas64_12.dll` et al. are actually callable. If the GPU path is broken, it silently falls back to CPU before the user ever presses the hotkey.
-- **One-time device benchmark.** On the very first launch Silicant runs five synthetic inference passes, measures the median real-time factor, and if the device is too slow for the medium model (RTF > 1.3), automatically switches to the small model. The result is persisted, so subsequent launches skip the benchmark entirely.
-- **Two Whisper sizes**, switchable at runtime from the UI:
-  - `small`: faster, lower accuracy
-  - `medium`: slower, higher accuracy
+- **Whisper large-v3-turbo**, OpenAI's fast variant of the largest Whisper model.
 - **8 languages** out of the box: German, English, French, Italian, Spanish, Portuguese, Dutch, Polish.
 
 ### Text injection
@@ -44,13 +32,14 @@ TODO: Place the three screenshots into the `docs/` folder with the filenames bel
 ### Audio capture
 - **Low-latency real-time capture** via [sounddevice](https://python-sounddevice.readthedocs.io/) (PortAudio is statically linked, no extra DLLs to install).
 - **16 kHz / 16-bit mono PCM**, the exact format Whisper expects.
-- **Live RMS volume metering** feeding the UI visualiser.
+- **Live frequency analysis** of the voice feeding the UI visualiser.
 - **Automatic microphone recovery.** If the default input device disappears (unplugged, switched, disabled), Silicant retries every 5 seconds and seamlessly resumes once a device becomes available again. A persistent notification pill tells the user what is happening.
 
 ### Hotkeys
 - **One global hotkey: `Shift` + `Win`**, with two modes chosen automatically based on how long you hold the keys:
   - **Hold-to-talk:** hold both keys while speaking, release to stop.
   - **Tap-to-toggle:** a quick tap (< 400 ms) starts a session, another tap stops it. Hands-free, no keys held down.
+- **Other shortcuts stay untouched.** Combinations that merely contain `Shift` + `Win`, such as `Win` + `Shift` + `S` for screenshots, do not trigger Silicant.
 - **Global listener** via [pynput](https://pynput.readthedocs.io/) running on its own thread, dispatching callbacks into the asyncio loop in a thread-safe manner.
 
 ### UI / Overlay
@@ -58,28 +47,34 @@ TODO: Place the three screenshots into the `docs/` folder with the filenames bel
 - **Automatic dark / light theme** detection via the Windows registry, so Silicant blends in with the rest of the desktop.
 - **Minimizable to a small circle** that shows only the microphone icon. Click to toggle the size.
 - **Auto-expand on hotkey.** If the bar is minimized when you press the hotkey, it pops open for the duration of the session and collapses again automatically once the final transcription is injected.
-- **Live volume visualiser** with nine animated vertical bars reacting to the microphone input.
+- **Live voice visualiser** that follows the actual sounds: vowels move the middle, hissing sounds such as "s" the outer bars.
+- **Scroll to change the language.** The mouse wheel works anywhere on the overlay.
 - **Status indicator** with three states: idle checkmark, recording dots, loading spinner.
 - **Notification pill** for loading progress, errors, and confirmations. Supports both persistent and auto-dismissing notifications (`info`, `loading`, `error`, `text`).
 - **Per-monitor DPI aware (v2)**, positions correctly on scaled displays (125 %, 150 %, 200 %).
-- **Click sounds** for start/stop feedback, toggleable from the settings menu.
 
 ### Reliability
 - **Single-instance guard** via a named Windows mutex prevents a second copy from starting.
-- **Safe CUDA model swapping.** Switching from `small` to `medium` (or vice versa) on a live CUDA device is explicitly orchestrated to avoid the hard crashes that ctranslate2's GPU destructor produces on Windows: the old model's VRAM is released through ctranslate2's own `unload_model()` API before the Python object is dropped, and empty shells are parked in a "graveyard" list so `__del__` only runs at interpreter shutdown.
-- **Rotating log file** written to the user's temp directory for post-mortem debugging.
+- **Log files** in the `logs` folder next to the program for troubleshooting. One file per start, the last 12 are kept.
 - **Graceful shutdown** of every module (recorder, transcriber, injector, UI, hotkey listener).
+
+## Privacy
+
+- Speech recognition runs entirely on your computer. Audio is processed in memory and never saved or sent anywhere.
+- **The log files contain the text you dictate**, in plain text. They stay on your computer. Read them before you share one, for example in a bug report, and delete the `logs` folder whenever you like.
 
 ## System requirements
 
 - **OS:** Windows 10 or 11 (64-bit)
-- **Python:** 3.10 or newer (only for running from source)
-- **RAM:** 4 GB for the small model, 8 GB recommended for the medium model
+- **Python:** 3.11 or newer (only for running from source)
+- **RAM:** 8 GB recommended
 - **GPU (optional):** NVIDIA GPU with CUDA 12 support. CUDA runtime libraries are shipped via pip, no manual CUDA Toolkit install required. Without a supported GPU, Silicant runs on CPU automatically.
 - **Microphone:** any Windows-recognised input device
-- **Whisper model:** a faster-whisper / CTranslate2 compatible Whisper model (e.g. [`Systran/faster-whisper-medium`](https://huggingface.co/Systran/faster-whisper-medium) on Hugging Face), placed next to the executable or the source folder (see [Installation](#installation)).
+- **Whisper model:** a faster-whisper / CTranslate2 compatible Whisper model ([`dropbox-dash/faster-whisper-large-v3-turbo`](https://huggingface.co/dropbox-dash/faster-whisper-large-v3-turbo) on Hugging Face, 1.6 GB), placed next to the executable or the source folder (see [Installation](#installation)).
 
 ## Installation
+
+> **Note:** The ready-made `Silicant.exe` of release v1.0.0 is an older version with the Medium and Small models. For the version described here, run Silicant from source or build the executable yourself.
 
 ### Running from source
 
@@ -91,37 +86,53 @@ venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-Download a faster-whisper model (for example [`Systran/faster-whisper-medium`](https://huggingface.co/Systran/faster-whisper-medium)) and place it next to the project in a folder named `model-medium/` (or `model-small/`):
+Download the Large Turbo model into the project folder:
+
+```bash
+hf download dropbox-dash/faster-whisper-large-v3-turbo --local-dir model-large-v3-turbo
+```
+
+The project folder then looks like this:
 
 ```
 silicant/
-├── main.py
-├── model-medium/
+├── src/
+├── model-large-v3-turbo/
 │   ├── model.bin
 │   ├── config.json
+│   ├── preprocessor_config.json
 │   ├── tokenizer.json
-│   └── vocabulary.txt
+│   └── vocabulary.json
 └── ...
 ```
 
 Then launch:
 
 ```bash
-python main.py
+python src/main.py
+```
+
+Run the automated tests (no microphone, model or GPU needed):
+
+```bash
+python -m unittest discover -t . -s tests
 ```
 
 ### Building a standalone executable
 
+Set up the virtual environment `venv` and download the model as described above, then run in the project folder:
+
 ```bash
-cd build
-build.bat
+build\build.bat
 ```
 
-The build scripts in `build/` use PyInstaller + `main.spec` to produce `dist/Silicant.exe`, and `copy_cuda_dlls.py` places the NVIDIA runtime DLLs next to it so the resulting app is fully self-contained. Copy a model folder next to `Silicant.exe` and you are ready to go.
+The script uses the Python of `venv`, builds the app with PyInstaller and copies the NVIDIA libraries and the model into it. The result is the folder `build\dist\Silicant`. It contains everything Silicant needs, so always move or copy the whole folder, not just `Silicant.exe`. Each build replaces this folder.
+
+**Autostart:** `Silicant.exe` starts together with Windows from its first launch on. Quitting it with the off button removes it from autostart until you launch it again. When run from source, Silicant leaves autostart alone.
 
 ## Usage
 
-1. Launch **Silicant**. On the very first start, a short one-time benchmark picks the best model for your hardware.
+1. Launch **Silicant**. It is ready as soon as the checkmark appears.
 2. Place your text cursor anywhere that accepts typed input: a browser, Word, a chat window, an IDE, a terminal.
 3. Press `Shift` + `Win`:
    - **Hold** both keys while speaking; release to stop.
@@ -130,12 +141,10 @@ The build scripts in `build/` use PyInstaller + `main.spec` to produce `dist/Sil
 
 ### Settings overlay
 
-Click the Silicant pill to reveal the settings panel:
+Right-click the Silicant pill to show the settings buttons above it:
 
-- **Small / Medium toggle:** switches the Whisper model on the fly. The choice is remembered across launches.
-- **Language picker:** choose among the 8 supported languages.
-- **Microphone icon:** toggles start/stop click sounds.
-- **Beenden:** quits the application.
+- **Language:** choose among the 8 supported languages by clicking, or by scrolling anywhere on the overlay.
+- **Off button:** quits the application.
 
 ## Built with
 
@@ -146,7 +155,8 @@ Click the Silicant pill to reveal the settings panel:
 | [sounddevice](https://python-sounddevice.readthedocs.io/) | 0.5.5 | Real-time microphone capture (PortAudio) |
 | [pynput](https://pynput.readthedocs.io/) | 1.8.1 | Global keyboard hotkey listener |
 | [Pillow](https://python-pillow.org/) | >= 10.0 | Image processing for the overlay icons |
-| [NumPy](https://numpy.org/) | 2.3.5 | Audio buffers & benchmark signal generation |
+| [PyAV](https://pyav.org/) | 16.1.0 | Audio decoding for faster-whisper |
+| [NumPy](https://numpy.org/) | 2.3.5 | Audio buffers & frequency analysis |
 | [huggingface_hub](https://github.com/huggingface/huggingface_hub) | 1.5.0 | Model loading helpers |
 | [tokenizers](https://github.com/huggingface/tokenizers) | 0.22.2 | Whisper tokenisation |
 | nvidia-cuda-runtime-cu12 | n/a | Bundled CUDA runtime (no toolkit install needed) |
@@ -160,15 +170,21 @@ Click the Silicant pill to reveal the settings panel:
 
 ```
 silicant/
-├── main.py              # Async orchestrator, wires all modules together
-├── audio_recorder.py    # sounddevice capture with auto-recovery
-├── transcriber.py       # faster-whisper streaming transcription
-├── text_injector.py     # Win32 SendInput text injection worker
-├── hotkey_manager.py    # pynput global hotkey listener
-├── overlay_ui.py        # Tkinter pill overlay, visualiser, notifications
-├── device_config.py     # Persistent user config (JSON)
-├── logger.py            # Shared logger with rotating file handler
+├── src/
+│   ├── main.py              # Async orchestrator, wires all modules together
+│   ├── audio_recorder.py    # sounddevice capture with auto-recovery
+│   ├── transcriber.py       # faster-whisper streaming transcription
+│   ├── text_injector.py     # Win32 SendInput text injection worker
+│   ├── hotkey_manager.py    # pynput global hotkey listener
+│   ├── overlay_ui.py        # Tkinter pill overlay, visualiser, notifications
+│   ├── speech_filter.py     # Drops text that nobody said
+│   ├── voice_levels.py      # Frequency analysis for the visualiser
+│   ├── device_config.py     # Persistent user config (JSON)
+│   └── logger.py            # One log file per start, keeps the last 12
+├── tests/               # Automated tests
+├── assets/              # Application icon
 ├── requirements.txt
+├── version.txt          # Version information of the .exe
 ├── build/               # PyInstaller build scripts (not needed at runtime)
 │   ├── build.bat
 │   ├── main.spec

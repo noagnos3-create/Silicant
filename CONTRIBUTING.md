@@ -13,7 +13,8 @@ Thank you for your interest in contributing!
 
 - Keep pull requests focused on a single change
 - Write clear commit messages
-- Test your changes before submitting
+- Test your changes before submitting: `python -m unittest discover -t . -s tests`
+- Do not attach log files without checking them first, they contain dictated text
 - Follow the existing code style
 
 ## License
