@@ -22,7 +22,17 @@
 #               --noconsole \
 #               main.py
 
+from importlib.util import find_spec
+
 from PyInstaller.utils.hooks import collect_all
+
+# PyInstaller only warns about missing packages, and the finished .exe would not start.
+missing = [name for name in (
+    'faster_whisper', 'ctranslate2', 'pynput', 'sounddevice', 'numpy', 'PIL',
+    'huggingface_hub', 'tokenizers', 'av',
+) if find_spec(name) is None]
+if missing:
+    raise SystemExit(f"Missing packages: {', '.join(missing)}. Run: pip install -r requirements.txt")
 
 # Collect all files (binaries, data, hiddenimports) for dynamically-loaded packages
 datas_fw,     binaries_fw,     hiddenimports_fw     = collect_all('faster_whisper')

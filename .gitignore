@@ -1,5 +1,6 @@
 # Build output
 dist/
+build/build/
 
 # PyInstaller
 *.spec.bak
@@ -29,8 +30,10 @@ env/
 
 # Model files (large binaries – stored separately outside OneDrive)
 Modell*/
+model/
+model-*/
 
-# User config (machine-specific, contains benchmark results)
+# User config (machine-specific)
 silicant_config.json
 
 # Session logs

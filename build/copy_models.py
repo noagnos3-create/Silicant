@@ -13,46 +13,24 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>."""
-"""Helper script: copies both Whisper model folders into dist\Silicant\."""
+"""Helper script: copies the Whisper model folder into dist\\Silicant\\."""
 import shutil
 import sys
 from pathlib import Path
 
-MODELS = [
-    ("Modell faster wispr medium int8", "model-medium"),
-    ("Modell faster wispr small int8",  "model-small"),
-]
-# (src_name, dst_name_in_dst)
-FILES = ["model.bin", "tokenizer.json", "vocabulary.txt"]
-# config.json is copied with a different destination name
-CONFIG_SRC = "config.json"
-CONFIG_DST = "config.json"
+PROJECT = Path(__file__).resolve().parent.parent
+DIST = Path(__file__).resolve().parent / "dist" / "Silicant"
 
-errors = 0
-for src_name, dst_name in MODELS:
-    src = Path(src_name)
-    dst = Path("dist") / "Silicant" / dst_name
+MODEL = "model-large-v3-turbo"
+# preprocessor_config.json is essential: large-v3 models use 128 instead of 80 mel bands.
+FILES = ["model.bin", "config.json", "preprocessor_config.json", "tokenizer.json", "vocabulary.json"]
 
-    if not (src / "model.bin").is_file():
-        print(f"  [FEHLER] model.bin nicht gefunden in '{src_name}'")
-        errors += 1
-        continue
-
-    dst.mkdir(parents=True, exist_ok=True)
-    for f in FILES:
-        src_file = src / f
-        if src_file.is_file():
-            shutil.copy2(src_file, dst / f)
-            print(f"  Kopiert: {dst_name}/{f}")
-        else:
-            print(f"  [WARNUNG] Datei fehlt: {src_name}/{f}")
-
-    src_config = src / CONFIG_SRC
-    if src_config.is_file():
-        shutil.copy2(src_config, dst / CONFIG_DST)
-        print(f"  Kopiert: {dst_name}/{CONFIG_DST}  (aus {CONFIG_SRC})")
-    else:
-        print(f"  [WARNUNG] Datei fehlt: {src_name}/{CONFIG_SRC}")
-
-if errors:
+missing = [file for file in FILES if not (PROJECT / MODEL / file).is_file()]
+if missing:
+    print(f"  [FEHLER] In '{PROJECT / MODEL}' fehlt: {', '.join(missing)}")
     sys.exit(1)
+
+(DIST / MODEL).mkdir(parents=True, exist_ok=True)
+for file in FILES:
+    shutil.copy2(PROJECT / MODEL / file, DIST / MODEL / file)
+    print(f"  Kopiert: {MODEL}/{file}")
