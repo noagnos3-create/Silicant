@@ -18,9 +18,11 @@ overlay_ui.py — Modern floating overlay window (always-on-top).
 
 Features:
   • Pill-shaped transparent window (auto dark/light theme) with a thin border
-  • Live volume visualizer: animated vertical bars + microphone icon
+  • Live voice visualizer: bars follow the sounds of the voice + microphone icon
   • Status indicator (idle checkmark / recording dots / loading spinner)
   • Draggable window
+  • Settings menu (right click): language and off button
+  • Scrolling anywhere on the overlay changes the language
   • Minimizable to a small circle (just the microphone)
     - Clicks toggle the size.
     - Global hotkeys auto-expand and auto-minimize after a 0.7s delay.
@@ -39,15 +41,14 @@ import tkinter.font as tkfont
 import math
 import time
 import winreg
+from collections import deque
 from io import BytesIO
 from pathlib import Path
-
-import numpy as np
-import sounddevice as sd
 
 from PIL import Image, ImageDraw
 
 from logger import get_logger
+from voice_levels import BAND_COUNT, FRAME_SEC
 
 logger = get_logger("overlay_ui")
 
@@ -97,11 +98,14 @@ THEME_LIGHT = {
 }
 
 # Visualizer geometry — unchanged by theme
-VIS_BAR_COUNT   = 9
-VIS_BAR_WIDTH   = 4
-VIS_BAR_SPACING = 6
-VIS_HEIGHT_MAX  = 20
+VIS_BAR_COUNT   = 2 * BAND_COUNT - 1   # mirrored: low sounds in the middle, high outside
+VIS_BAR_WIDTH   = 3
+VIS_BAR_SPACING = 3
+VIS_HEIGHT_MAX  = 30
 VIS_HEIGHT_MIN  = 3
+VIS_STEPS       = 2     # pre-rendered bar images per pixel of height (smooth motion)
+VIS_ATTACK_SEC  = 0.025 # how fast bars rise with the voice …
+VIS_RELEASE_SEC = 0.11  # … and how gently they fall back
 
 BORDER_WIDTH = 1
 
@@ -119,18 +123,16 @@ WIN_NOTIF_PADDING_H = 14   # horizontal padding inside the notification pill
 WIN_NOTIF_ICON_W    = 22   # width reserved for the warning/info icon
 WIN_NOTIF_MAX_W     = 400  # maximum notification pill width
 
-# Toggle switch geometry
-TOGGLE_TRACK_W = 36   # width of the sliding track
-TOGGLE_TRACK_H = 20   # height of the sliding track
-TOGGLE_KNOB_D  = 16   # knob diameter
-TOGGLE_PAD     = 2    # margin between knob edge and track edge
+# Buttons of the settings menu: a row of square pills above the main pill
+MENU_PILL_SIZE      = WIN_NOTIF_HEIGHT
+MENU_PILL_RADIUS    = 16
+MENU_ICON_SIZE      = 17
+MENU_HOVER_STEPS    = 6     # pre-rendered colours between normal and hover
+MENU_SCROLL_STAY    = 2.0   # seconds a menu opened by scrolling stays visible
 
-# Context menu layout
-MENU_PAD_H     = 10   # horizontal outer padding
-MENU_LABEL_GAP = 6    # gap between text label and track edge
-MENU_DIV_GAP   = 8    # gap on each side of the vertical divider
-MENU_LANG_ROW_H = WIN_NOTIF_HEIGHT  # height of the language selection row
-LANG_PILL_RADIUS = 16              # corner radius for the square language pill
+LANG_ROW_HEIGHT     = 24    # distance between two languages while scrolling
+LANG_SCROLL_SEC     = 0.07  # how quickly the display follows the wheel
+WHEEL_NOTCH         = 120   # Windows: one notch of a mouse wheel
 
 # Available languages (ISO code, display name in German)
 LANGUAGES = [
@@ -179,15 +181,96 @@ def _detect_dark_mode() -> bool:
         logger.warning("Could not read Windows theme, defaulting to Dark: %s", e)
         return True
 
+class MenuPill:
+    """One square button of the settings menu, in a small window of its own.
+
+    *draw(pill)* draws the content on the canvas, *on_click(event)* is called
+    for a click. Scrolling is passed on to the overlay.
+    """
+
+    def __init__(self, ui, draw, on_click):
+        self._ui = ui
+        self._draw = draw
+        self._on_click = on_click
+        self._hover = 0.0          # 0 = normal, 1 = hover colour
+        self._geometry = ""
+        self.hovered = False
+
+        self.win = tk.Toplevel(ui.root)
+        self.win.withdraw()
+        self.win.overrideredirect(True)
+        self.win.attributes("-topmost", True)
+        self.canvas = tk.Canvas(self.win, width=MENU_PILL_SIZE, height=MENU_PILL_SIZE,
+                                highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Enter>", lambda _event: self._set_hovered(True))
+        self.canvas.bind("<Leave>", lambda _event: self._set_hovered(False))
+        self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<MouseWheel>", ui._on_scroll)
+        self.apply_theme()
+
+    def apply_theme(self):
+        theme = self._ui._theme
+        self.win.configure(bg=theme["transparent"])
+        self.win.wm_attributes("-transparentcolor", theme["transparent"])
+        self.win.attributes("-alpha", theme["alpha"])
+        self.canvas.configure(bg=theme["transparent"])
+
+    def place(self, x: int, y: int):
+        geometry = f"{MENU_PILL_SIZE}x{MENU_PILL_SIZE}+{x}+{y}"
+        if geometry != self._geometry:
+            self._geometry = geometry
+            self.win.geometry(geometry)
+
+    def show(self):
+        self._set_hovered(False)
+        self.update()
+        self.win.deiconify()
+        self.win.lift()
+
+    def hide(self):
+        self._set_hovered(False)
+        self.win.withdraw()
+
+    def update(self):
+        """Redraw; called every frame while the menu is visible."""
+        self._hover += ((1.0 if self.hovered else 0.0) - self._hover) * 0.35
+        c, theme, r, end = self.canvas, self._ui._theme, MENU_PILL_RADIUS, MENU_PILL_SIZE - 1
+        c.delete("all")
+        outline = [
+            1 + r, 1, end - r, 1, end, 1, end, 1 + r, end, end - r, end, end,
+            end - r, end, 1 + r, end, 1, end, 1, end - r, 1, 1 + r, 1, 1,
+        ]
+        c.create_polygon(outline, smooth=True, fill=theme["bg"], outline="")
+        self._draw(self)
+        # The border comes last, so that scrolling text never covers it
+        c.create_polygon(outline, smooth=True, fill="", outline=theme["border"],
+                         width=BORDER_WIDTH)
+        c.create_line(0, 0, MENU_PILL_SIZE, 0, fill=theme["transparent"])   # above the border
+
+    def draw_icon(self, images):
+        step = round(self._hover * MENU_HOVER_STEPS)
+        self.canvas.create_image(MENU_PILL_SIZE // 2, MENU_PILL_SIZE // 2,
+                                 anchor="center", image=images[step])
+
+    def _set_hovered(self, hovered: bool):
+        self.hovered = hovered
+        if not hovered:
+            self._hover = 0.0
+
+    def _on_release(self, event):
+        # Releasing the button outside the pill does not count as a click
+        if 0 <= event.x < MENU_PILL_SIZE and 0 <= event.y < MENU_PILL_SIZE:
+            self._on_click(event)
+
+
 class OverlayUI:
     """
     Pill-shaped, semi-transparent always-on-top overlay for Silicant.
     """
 
-    def __init__(self, on_quit=None, on_model_change=None, on_language_change=None,
-                 on_sound_toggle=None,
-                 initial_model="medium", initial_language="de",
-                 initial_sounds_enabled=True):
+    def __init__(self, on_quit=None, on_language_change=None,
+                 initial_language="de"):
         # ── Auto-detect Windows Dark / Light mode ────────────────────
         self._is_dark = _detect_dark_mode()
         self._theme = THEME_DARK if self._is_dark else THEME_LIGHT
@@ -196,14 +279,13 @@ class OverlayUI:
         logger.info("Detected Windows theme: %s Mode", mode_label)
 
         self._on_quit = on_quit
-        self._on_model_change = on_model_change
         self._on_language_change = on_language_change
-        self._on_sound_toggle = on_sound_toggle
-        self._click_sounds_enabled = initial_sounds_enabled
 
-        # Audio smoothing
-        self._volume = 0.0
+        # Voice display: levels arrive in chunks and are played back evenly
+        self._level_frames = deque()          # (time to show, levels per band)
+        self._levels = [0.0] * BAND_COUNT     # levels to show right now
         self._bar_heights = [float(VIS_HEIGHT_MIN)] * VIS_BAR_COUNT
+        self._last_vis_time = 0.0
 
         # Splash / loading state
         self._splash_active = False
@@ -280,6 +362,7 @@ class OverlayUI:
             self.canvas.bind("<B1-Motion>", self._on_drag)
             self.canvas.bind("<ButtonRelease-1>", self._on_release)
             self.canvas.bind("<Button-3>", self._on_right_click)
+            self.canvas.bind("<MouseWheel>", self._on_scroll)
             self.canvas.bind("<Enter>", self._on_mic_hover_enter)
             self.canvas.bind("<Leave>", self._on_mic_hover_leave)
 
@@ -310,114 +393,28 @@ class OverlayUI:
                 highlightthickness=0,
             )
             self._notif_canvas.pack(fill="both", expand=True)
+            self._notif_canvas.bind("<MouseWheel>", self._on_scroll)
 
             # Font für genaue Pill-Breitenberechnung (einmalig erstellen)
             self._notif_font = tkfont.Font(family="Segoe UI", size=9)
 
-            # ── Context Menu Pill ────────────────────────────────────
-            self._menu_visible     = False
-            self._menu_hovered_btn = False
-            self._menu_hovered_zone  = None
-            self._menu_pos_x = 0.0
-            self._menu_pos_y = 0.0
-            self._menu_hover_small   = 0.0
-            self._menu_hover_medium  = 0.0
-            self._menu_hover_beenden = 0.0
+            # ── Settings menu ───────────────────────────────────────
+            self._menu_visible = False
+            self._menu_close_at = None        # set if the menu closes by itself
 
-            # Language selection state
-            _lang_codes = [code for code, _ in LANGUAGES]
-            self._lang_idx = _lang_codes.index(initial_language) if initial_language in _lang_codes else 0
+            # Language: a wheel that turns smoothly to the selected entry.
+            # The numbers keep counting, so that it turns on from the last to the first.
+            codes = [code for code, _ in LANGUAGES]
+            self._lang_target = codes.index(initial_language) if initial_language in codes else 0
+            self._lang_pos = float(self._lang_target)
+            self._last_lang_time = 0.0
+            self._scroll_rest = 0
 
-            # Language slide animation
-            self._lang_anim_start     = -999.0
-            self._lang_anim_dir       = 1
-            self._lang_anim_prev_code = ""
-            self._lang_anim_dur       = 0.14   # two phases × 0.07 s each — snappy
-
-            # Language pill state
-            self._lang_visible      = False
-
-            # Toggle state
-            self._toggle_target         = 1 if initial_model == "medium" else 0
-            self._toggle_pos            = float(self._toggle_target)
-            self._toggle_anim_from      = float(self._toggle_target)
-            self._toggle_anim_start     = 0.0
-            self._toggle_anim_dur       = 0.28   # Sekunden für eine Umschaltbewegung
-            self._toggle_dragging       = False
-            self._toggle_drag_start_x   = 0.0
-            self._toggle_drag_start_pos = 0.0
-            self._toggle_drag_dir       = 0
-            self._toggle_knob_stretch   = 0.0
-
-            # Menu layout — computed from font metrics once
-            _small_w   = self._notif_font.measure("Small")
-            _medium_w  = self._notif_font.measure("Medium")
-            _beenden_w = self._notif_font.measure("Beenden")
-
-            self._menu_small_lx  = MENU_PAD_H
-            self._menu_toggle_x  = MENU_PAD_H + _small_w + MENU_LABEL_GAP
-            self._menu_medium_lx = self._menu_toggle_x + TOGGLE_TRACK_W + MENU_LABEL_GAP
-            self._menu_divider_x = self._menu_medium_lx + _medium_w + MENU_DIV_GAP
-            self._menu_btn_cx    = self._menu_divider_x + 1 + MENU_DIV_GAP + _beenden_w // 2
-
-            self._menu_width  = self._menu_btn_cx + _beenden_w // 2 + MENU_PAD_H
-            self._menu_height = WIN_NOTIF_HEIGHT
-
-            self._menu_win = tk.Toplevel(self.root)
-            self._menu_win.overrideredirect(True)
-            self._menu_win.attributes("-topmost", True)
-            self._menu_win.configure(bg=transparent)
-            self._menu_win.wm_attributes("-transparentcolor", transparent)
-            self._menu_win.attributes("-alpha", 0.0)
-            self._menu_win.withdraw()
-
-            self._menu_canvas = tk.Canvas(
-                self._menu_win,
-                width=self._menu_width,
-                height=self._menu_height,
-                bg=transparent,
-                highlightthickness=0,
-            )
-            self._menu_canvas.pack(fill="both", expand=True)
-            self._menu_canvas.bind("<Motion>",          self._on_menu_motion)
-            self._menu_canvas.bind("<Leave>",           self._on_menu_leave)
-            self._menu_canvas.bind("<ButtonPress-1>",   self._on_menu_press)
-            self._menu_canvas.bind("<B1-Motion>",       self._on_menu_drag)
-            self._menu_canvas.bind("<ButtonRelease-1>", self._on_menu_release)
-            self._menu_canvas.bind("<MouseWheel>",      self._on_menu_scroll)
-
-            # ── Language Pill (separate pill to the left of the main bar) ──
-            self._lang_pill_h = WIN_NOTIF_HEIGHT
-            self._lang_pill_w = self._lang_pill_h  # square
-
-            self._lang_win = tk.Toplevel(self.root)
-            self._lang_win.overrideredirect(True)
-            self._lang_win.attributes("-topmost", True)
-            self._lang_win.configure(bg=transparent)
-            self._lang_win.wm_attributes("-transparentcolor", transparent)
-            self._lang_win.attributes("-alpha", 0.0)
-            self._lang_win.withdraw()
-
-            self._lang_canvas = tk.Canvas(
-                self._lang_win,
-                width=self._lang_pill_w,
-                height=self._lang_pill_h,
-                bg=transparent,
-                highlightthickness=0,
-            )
-            self._lang_canvas.pack(fill="both", expand=True)
-            self._lang_canvas.bind("<Motion>",          self._on_lang_motion)
-            self._lang_canvas.bind("<Leave>",           self._on_lang_leave)
-            self._lang_canvas.bind("<ButtonRelease-1>", self._on_lang_click)
-            self._lang_canvas.bind("<MouseWheel>",      self._on_lang_scroll)
-
-            # ── Toggle images (PIL antialiased) ─────────────────────
-            self._toggle_img_on    = None
-            self._toggle_img_off   = None
-            self._toggle_knob_imgs = []     # index = extra-Breite in px
-            self._toggle_knob_pad  = 2
-            self._toggle_knob_max_extra = 0
-            self._render_toggle_images()
+            self._render_menu_icons()
+            self._power_pill = MenuPill(self, self._draw_power, self._on_power_click)
+            self._lang_pill = MenuPill(self, self._draw_language, self._on_language_click)
+            # From right to left
+            self._menu_pills = (self._power_pill, self._lang_pill)
 
             # ── Animation loop ──────────────────────────────────────
             self._animate()
@@ -448,6 +445,7 @@ class OverlayUI:
 
         # Visualizer Bars (drawn in update, but we prepare IDs)
         self._vis_bars = []
+        self._render_bar_images()
         bar_x = 43 # Shifted 1px left for better visual weight (Mic gap: 21px)
 
         # Center the status indicator symmetrically between visualizer and right edge
@@ -455,11 +453,7 @@ class OverlayUI:
         self._status_cx = (actual_vis_end + WIN_WIDTH_MAX) // 2
         for i in range(VIS_BAR_COUNT):
             x = bar_x + (i * (VIS_BAR_WIDTH + VIS_BAR_SPACING))
-            b = self.canvas.create_rectangle(
-                x, self._cy,
-                x + VIS_BAR_WIDTH, self._cy,
-                fill=self._theme["vis"], outline="", tags="fadeable"
-            )
+            b = self.canvas.create_image(-100, -100, anchor="center", tags="fadeable")
             self._vis_bars.append((b, x))
 
         # Loading text — centered in the pill, only visible during splash
@@ -498,8 +492,7 @@ class OverlayUI:
         self.canvas.configure(bg=transparent)
         self.root.attributes("-alpha", self._theme["alpha"])
         # Recolor the persistent bar canvas items
-        for bar_id, _ in self._vis_bars:
-            self.canvas.itemconfig(bar_id, fill=self._theme["vis"])
+        self._render_bar_images()
         self.canvas.itemconfig("splash", fill=self._theme["text_active"])
         # Update notification pill transparent color
         try:
@@ -508,63 +501,73 @@ class OverlayUI:
             self._notif_canvas.configure(bg=transparent)
         except tk.TclError:
             pass
-        # Update context menu pill transparent color
-        try:
-            self._menu_win.configure(bg=transparent)
-            self._menu_win.wm_attributes("-transparentcolor", transparent)
-            self._menu_canvas.configure(bg=transparent)
-            if self._menu_visible:
-                self._draw_menu_content()
-        except tk.TclError:
-            pass
-        self._render_toggle_images()
+        # Settings menu
+        self._render_menu_icons()
+        for pill in self._menu_pills:
+            pill.apply_theme()
 
-    def _render_toggle_images(self):
-        """Pre-render antialiased toggle images via 4× supersampling + LANCZOS."""
-        SCALE = 4
-        W, H = TOGGLE_TRACK_W, TOGGLE_TRACK_H
-        r     = H // 2
-        theme = self._theme
+    @staticmethod
+    def _to_photo(img):
+        buf = BytesIO()
+        img.save(buf, format='PNG')
+        return tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
 
-        def hex_to_rgb(h):
-            h = h.lstrip('#')
-            return tuple(int(h[i:i+2], 16) for i in (0, 2, 4))
-
-        def pill_photo(fill_hex, bg_hex):
-            img  = Image.new('RGB', (W * SCALE, H * SCALE), hex_to_rgb(bg_hex))
-            draw = ImageDraw.Draw(img)
-            draw.rounded_rectangle(
-                [0, 0, W * SCALE - 1, H * SCALE - 1],
-                radius=r * SCALE, fill=hex_to_rgb(fill_hex),
+    def _render_bar_images(self):
+        """Pre-render the bars of the voice display: antialiased, rounded ends."""
+        SCALE = 8
+        color = self._theme["vis"]
+        self._bar_images = []
+        count = (VIS_HEIGHT_MAX - VIS_HEIGHT_MIN) * VIS_STEPS + 1
+        # Odd height, so that the image is centred exactly on the middle line
+        w, h = VIS_BAR_WIDTH, VIS_HEIGHT_MAX + 1
+        for i in range(count):
+            height = (VIS_HEIGHT_MIN + i / VIS_STEPS) * SCALE
+            top = (h * SCALE - height) / 2
+            mask = Image.new("L", (w * SCALE, h * SCALE), 0)
+            ImageDraw.Draw(mask).rounded_rectangle(
+                [0, top, w * SCALE - 1, top + height - 1],
+                radius=w * SCALE / 2, fill=255,
             )
-            img = img.resize((W, H), Image.LANCZOS)
-            buf = BytesIO()
-            img.save(buf, format='PNG')
-            return tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+            img = Image.new("RGBA", (w, h), color)
+            img.putalpha(mask.resize((w, h), Image.LANCZOS))
+            self._bar_images.append(self._to_photo(img))
 
-        def knob_photo(extra_w=0):
-            """Knob als weiße Pill — extra_w px breiter für Stretch-Animation."""
-            D  = TOGGLE_KNOB_D
-            Wk = D + extra_w
-            P  = 2
-            img  = Image.new('RGBA', ((Wk + P * 2) * SCALE, (D + P * 2) * SCALE), (0, 0, 0, 0))
-            draw = ImageDraw.Draw(img)
-            draw.rounded_rectangle(
-                [P * SCALE, P * SCALE, (P + Wk) * SCALE - 1, (P + D) * SCALE - 1],
-                radius=D // 2 * SCALE, fill=(255, 255, 255, 255),
-            )
-            img = img.resize((Wk + P * 2, D + P * 2), Image.LANCZOS)
-            buf = BytesIO()
-            img.save(buf, format='PNG')
-            return tk.PhotoImage(data=base64.b64encode(buf.getvalue()))
+    def _render_menu_icons(self):
+        """Pre-render the icon of the off button for each hover step."""
+        self._power_images = self._render_icon(self._power_mask)
 
-        MAX_EXTRA = 8
-        bg = theme['bg']
-        self._toggle_img_on        = pill_photo(theme['idle'],     bg)
-        self._toggle_img_off       = pill_photo(theme['text_dim'], bg)
-        self._toggle_knob_imgs     = [knob_photo(e) for e in range(MAX_EXTRA + 1)]
-        self._toggle_knob_pad      = 2
-        self._toggle_knob_max_extra = MAX_EXTRA
+    def _render_icon(self, draw_mask):
+        SCALE = 16
+        size = MENU_ICON_SIZE * SCALE
+        mask = Image.new("L", (size, size), 0)
+        draw_mask(ImageDraw.Draw(mask), size)
+        mask = mask.resize((MENU_ICON_SIZE, MENU_ICON_SIZE), Image.LANCZOS)
+        images = []
+        for step in range(MENU_HOVER_STEPS + 1):
+            color = self._blend(self._theme["text_active"], self._theme["idle"],
+                                step / MENU_HOVER_STEPS)
+            img = Image.new("RGBA", mask.size, color)
+            img.putalpha(mask)
+            images.append(self._to_photo(img))
+        return images
+
+    @staticmethod
+    def _power_mask(draw, size):
+        """A ring with a gap at the top and a bar in it."""
+        c = size / 2
+        stroke = size * 0.118
+        r = size / 2 - stroke / 2            # centre line of the ring
+        cy = c + size * 0.01
+        gap = 39                             # degrees left and right of the top
+        outer = r + stroke / 2
+        draw.arc([c - outer, cy - outer, c + outer, cy + outer],
+                 start=-90 + gap, end=270 - gap, fill=255, width=round(stroke))
+        for side in (-1, 1):                 # rounded ends of the ring
+            a = math.radians(gap)
+            x, y, e = c + side * r * math.sin(a), cy - r * math.cos(a), stroke / 2
+            draw.ellipse([x - e, y - e, x + e, y + e], fill=255)
+        bar = size * 0.078                   # half the width of the bar
+        draw.rounded_rectangle([c - bar, 0, c + bar, size * 0.55], radius=bar, fill=255)
 
     def _check_theme(self):
         """Poll the Windows registry every 5 s and switch theme if mode changed."""
@@ -610,14 +613,9 @@ class OverlayUI:
         self._apply_geometry(int(self._current_width))
 
     def _on_release(self, event):
-        # When menu is open: mic click toggles sounds, anything else closes the menu
+        # When the menu is open, a click on the bar closes it
         if self._menu_visible:
-            if not getattr(self, '_dragged', False) and self._is_mic_hit(event.x, event.y):
-                self._click_sounds_enabled = not self._click_sounds_enabled
-                if self._on_sound_toggle:
-                    self._on_sound_toggle(self._click_sounds_enabled)
-            else:
-                self._hide_context_menu()
+            self._hide_menu()
             return
 
         # If we didn't drag it, check if it was a short click (tap)
@@ -646,7 +644,7 @@ class OverlayUI:
             return
         self._is_minimized = True
         self._auto_close = False
-        self._hide_context_menu()
+        self._hide_menu()
 
     def show_splash(self):
         """Expand the overlay and show the loading text while the model is loading."""
@@ -683,13 +681,6 @@ class OverlayUI:
     def _on_mic_hover_leave(self, _event=None):
         self._mic_hover = False
 
-    def _is_mic_hit(self, x: int, y: int) -> bool:
-        """Returns True if (x, y) is within the microphone icon hit area."""
-        progress = (self._current_width - WIN_WIDTH_MIN) / (WIN_WIDTH_MAX - WIN_WIDTH_MIN)
-        cx = 25 + (22 - 25) * progress
-        cy = self._cy
-        return (cx - 14 <= x <= cx + 14) and (cy - 14 <= y <= cy + 14)
-
     def _draw_microphone(self, t):
         self.canvas.delete("vis_mic")
         # Base X on minimised width so it stays in the circle center when minimized,
@@ -718,41 +709,43 @@ class OverlayUI:
         self.canvas.create_line(cx, cy + 5, cx, cy + 8, fill=color, width=2, tags="vis_mic")
         self.canvas.create_line(cx - 3, cy + 8, cx + 3, cy + 8, fill=color, width=2, tags="vis_mic")
 
-        # Strikethrough: only when settings menu is open and sounds are disabled
-        if self._menu_visible and not self._click_sounds_enabled:
-            self.canvas.create_line(
-                cx - 8, cy - 9, cx + 8, cy + 9,
-                fill=color, width=2, tags="vis_mic",
-            )
-
     def _draw_visualizer(self, t, is_visible):
         if self._splash_active:
             self.canvas.delete("vis_mic")
             for bar_id, _ in self._vis_bars:
-                self.canvas.coords(bar_id, -100, -100, -100, -100)
+                self.canvas.coords(bar_id, -100, -100)
             return
 
         self._draw_microphone(t)
 
-        target_peak = max(VIS_HEIGHT_MIN, self._volume * VIS_HEIGHT_MAX)
+        now = time.time()
+        elapsed = min(now - self._last_vis_time, 0.1)
+        self._last_vis_time = now
+        while self._level_frames and self._level_frames[0][0] <= now:
+            self._levels = self._level_frames.popleft()[1]
+
+        rise = 1.0 - math.exp(-elapsed / VIS_ATTACK_SEC)
+        fall = 1.0 - math.exp(-elapsed / VIS_RELEASE_SEC)
+        middle = VIS_BAR_COUNT // 2
 
         for i, (bar_id, x) in enumerate(self._vis_bars):
-            if not is_visible:
-                # hide completely
-                self.canvas.coords(bar_id, -100, -100, -100, -100)
-                continue
-
             if self._recording:
-                wave = (math.sin(t * 15.0 + i * 1.5) + math.cos(t * 23.0 - i * 0.7)) / 2.0
-                wave = (wave + 1) / 2.0
-                target_h = max(VIS_HEIGHT_MIN, target_peak * wave)
-                self._bar_heights[i] += (target_h - self._bar_heights[i]) * 0.4
+                level = self._levels[abs(i - middle)]
+                # A faint ripple shows that Silicant is listening during pauses
+                ripple = 1.2 * (math.sin(t * 5.0 - abs(i - middle) * 0.9) + 1.0) * (1.0 - level)
+                target = VIS_HEIGHT_MIN + ripple + level * (VIS_HEIGHT_MAX - VIS_HEIGHT_MIN)
             else:
-                self._bar_heights[i] = VIS_HEIGHT_MIN
+                target = VIS_HEIGHT_MIN
+            height = self._bar_heights[i]
+            height += (target - height) * (rise if target > height else fall)
+            self._bar_heights[i] = height = max(VIS_HEIGHT_MIN, min(VIS_HEIGHT_MAX, height))
 
-            h = self._bar_heights[i]
-
-            self.canvas.coords(bar_id, x, self._cy - h/2, x + VIS_BAR_WIDTH, self._cy + h/2)
+            if is_visible:
+                step = round((height - VIS_HEIGHT_MIN) * VIS_STEPS)
+                self.canvas.itemconfig(bar_id, image=self._bar_images[step])
+                self.canvas.coords(bar_id, x + VIS_BAR_WIDTH // 2, self._cy)
+            else:
+                self.canvas.coords(bar_id, -100, -100)   # hide completely
 
     def _draw_status(self, t, is_visible):
         self.canvas.delete("status_gfx")
@@ -836,59 +829,8 @@ class OverlayUI:
             self._draw_status(t, is_visible)
             self._update_notification()
 
-            # Animate context menu
             if self._menu_visible:
-                # Knob position — zeitbasiertes Smoothstep (gleich flüssig in beide Richtungen)
-                if not self._toggle_dragging:
-                    elapsed = time.time() - self._toggle_anim_start
-                    if elapsed >= self._toggle_anim_dur:
-                        self._toggle_pos = float(self._toggle_target)
-                    else:
-                        p = elapsed / self._toggle_anim_dur
-                        ease = p * p * (3.0 - 2.0 * p)   # smoothstep
-                        self._toggle_pos = self._toggle_anim_from + \
-                            (float(self._toggle_target) - self._toggle_anim_from) * ease
-
-                # Label-Farb-Hover (schnell rein, sofort raus via _on_menu_leave)
-                for attr, zone in (
-                    ('_menu_hover_small',   'small'),
-                    ('_menu_hover_medium',  'medium'),
-                    ('_menu_hover_beenden', 'beenden'),
-                ):
-                    tgt = 1.0 if self._menu_hovered_zone == zone else 0.0
-                    cur = getattr(self, attr)
-                    setattr(self, attr, cur + (tgt - cur) * 0.35)
-
-                # Knob stretch
-                s_tgt = 1.0 if self._toggle_dragging else 0.0
-                self._toggle_knob_stretch += (s_tgt - self._toggle_knob_stretch) * 0.28
-
-                # Menu-Position direkt nachführen — wie Notification Pill
-                try:
-                    self._menu_win.geometry(
-                        f"{self._menu_width}x{self._menu_height}"
-                        f"+{self._anchor_x - self._menu_width}"
-                        f"+{self._anchor_y - self._menu_height - WIN_NOTIF_GAP}"
-                    )
-                except tk.TclError:
-                    pass
-
-                try:
-                    self._draw_menu_content()
-                except tk.TclError:
-                    pass
-
-            # Language pill (separate window to the left of the main bar)
-            if self._lang_visible:
-                lx = self._anchor_x - WIN_WIDTH_MAX - 8 - self._lang_pill_w
-                ly = self._anchor_y + (WIN_HEIGHT - self._lang_pill_h) // 2
-                try:
-                    self._lang_win.geometry(
-                        f"{self._lang_pill_w}x{self._lang_pill_h}+{lx}+{ly}"
-                    )
-                    self._draw_lang_pill()
-                except tk.TclError:
-                    pass
+                self._update_menu()
 
         except tk.TclError:
             return
@@ -955,13 +897,12 @@ class OverlayUI:
                 self._notif_visible = False
             return
 
-        # Position: above the main pill (or above the menu pill if it's open)
+        # Position: above the main pill (or above the menu if it's open)
         w = self._notif_width
         x = self._anchor_x - w
+        y = self._anchor_y - WIN_NOTIF_HEIGHT - WIN_NOTIF_GAP
         if self._menu_visible:
-            y = self._anchor_y - self._menu_height - WIN_NOTIF_HEIGHT - 2 * WIN_NOTIF_GAP
-        else:
-            y = self._anchor_y - WIN_NOTIF_HEIGHT - WIN_NOTIF_GAP
+            y -= MENU_PILL_SIZE + WIN_NOTIF_GAP
         try:
             if not self._notif_visible:
                 self._notif_win.deiconify()
@@ -1054,233 +995,112 @@ class OverlayUI:
         canvas.create_polygon(pts, fill=self._theme["bg"], outline=color, width=1.5, smooth=False)
         canvas.create_text(cx, cy + 1, text="!", fill=color, font=("Segoe UI", 7, "bold"))
 
-    # ── Context Menu ────────────────────────────────────────────────
+    # ── Settings menu ───────────────────────────────────────────────
     def _on_right_click(self, event):
-        """Expand the bar and toggle the context menu."""
+        """Expand the bar and open or close the settings menu."""
         self._hide_notification_immediately()
         self.expand(auto_close=False)
+        if self._menu_visible and self._menu_close_at is None:
+            self._hide_menu()
+        else:
+            self._show_menu()
+
+    def _show_menu(self, stay: float | None = None):
+        """Open the menu, for *stay* seconds or until the user closes it."""
+        self._menu_close_at = None if stay is None else time.time() + stay
         if self._menu_visible:
-            self._hide_context_menu()
-        else:
-            self._show_context_menu()
+            return
+        self._menu_visible = True
+        self._lang_pos = float(self._lang_target)
+        self._place_menu()
+        for pill in self._menu_pills:
+            pill.show()
 
-    def _show_context_menu(self):
-        """Position and show the context menu pill above the main pill."""
-        w = self._menu_width
-        h = self._menu_height
-        self._menu_pos_x = float(self._anchor_x - w)
-        self._menu_pos_y = float(self._anchor_y - h - WIN_NOTIF_GAP)
-        try:
-            self._menu_win.geometry(f"{w}x{h}+{int(self._menu_pos_x)}+{int(self._menu_pos_y)}")
-            self._menu_win.deiconify()
-            self._menu_win.lift()
-            self._menu_win.attributes("-alpha", self._theme["alpha"])
-            self._menu_visible = True
-            self._menu_hovered_btn = False
-            self._draw_menu_content()
-        except tk.TclError:
-            pass
-        self._show_lang_pill()
-
-    def _hide_context_menu(self):
-        """Hide the context menu pill."""
-        try:
-            self._menu_win.withdraw()
-        except tk.TclError:
-            pass
+    def _hide_menu(self):
         self._menu_visible = False
-        self._menu_hovered_btn = False
-        self._hide_lang_pill()
+        self._menu_close_at = None
+        for pill in self._menu_pills:
+            pill.hide()
 
-    def _on_menu_motion(self, event):
-        if event.x > self._menu_divider_x:
-            zone = 'beenden'
-        elif event.x < self._menu_toggle_x:
-            zone = 'small'
-        elif event.x > self._menu_toggle_x + TOGGLE_TRACK_W:
-            zone = 'medium'
-        else:
-            zone = None
-        self._menu_hovered_zone = zone
-        self._menu_hovered_btn  = (zone == 'beenden')
+    def _place_menu(self):
+        """Keep the menu in place, also while the bar is being dragged."""
+        y = self._anchor_y - MENU_PILL_SIZE - WIN_NOTIF_GAP
+        for slot, pill in enumerate(self._menu_pills):
+            pill.place(self._anchor_x - MENU_PILL_SIZE - slot * (MENU_PILL_SIZE + WIN_NOTIF_GAP), y)
 
-    def _on_menu_leave(self, event):
-        self._menu_hovered_zone  = None
-        self._menu_hovered_btn   = False
-        self._menu_hover_small   = 0.0
-        self._menu_hover_medium  = 0.0
-        self._menu_hover_beenden = 0.0
-
-    def _on_menu_press(self, event):
-        tx  = self._menu_toggle_x
-        tx2 = tx + TOGGLE_TRACK_W
-        if tx <= event.x <= tx2:
-            self._toggle_dragging     = True
-            self._toggle_drag_moved   = False
-            self._toggle_drag_start_x   = float(event.x)
-            self._toggle_drag_start_pos = self._toggle_pos
-
-    def _on_menu_drag(self, event):
-        if not self._toggle_dragging:
-            return
-        dx     = event.x - self._toggle_drag_start_x
-        if abs(dx) > 2:
-            self._toggle_drag_moved = True
-        travel = TOGGLE_TRACK_W - TOGGLE_KNOB_D - TOGGLE_PAD * 2
-        self._toggle_pos = max(0.0, min(1.0, self._toggle_drag_start_pos + dx / travel))
-        if dx > 0:
-            self._toggle_drag_dir = 1
-        elif dx < 0:
-            self._toggle_drag_dir = -1
-
-    def _on_menu_scroll(self, event):
-        """Scroll über dem Toggle-Bereich wechselt das Modell."""
-        if event.x <= self._menu_divider_x:
-            if event.delta > 0:
-                self._set_model("medium")
+    def _update_menu(self):
+        """Called every frame while the menu is visible."""
+        now = time.time()
+        if self._menu_close_at is not None and now > self._menu_close_at:
+            if any(pill.hovered for pill in self._menu_pills):
+                self._menu_close_at = now + 1.0      # still in use
             else:
-                self._set_model("small")
+                self._hide_menu()
+                return
 
-    def _on_menu_release(self, event):
-        if self._toggle_dragging:
-            self._toggle_dragging = False
-            self._toggle_drag_dir = 0
-            if self._toggle_drag_moved:
-                # Echtes Ziehen — zur nächsten Seite snappen
-                self._set_model("medium" if self._toggle_pos >= 0.5 else "small")
-            else:
-                # Einfacher Klick auf den Track — zur anderen Seite umschalten
-                self._set_model("small" if self._toggle_target == 1 else "medium")
-        elif event.x <= self._menu_divider_x:
-            # Click anywhere in toggle section — pick side based on track midpoint
-            track_mid = self._menu_toggle_x + TOGGLE_TRACK_W // 2
-            self._set_model("medium" if event.x >= track_mid else "small")
+        elapsed = min(now - self._last_lang_time, 0.1)
+        self._last_lang_time = now
+        distance = self._lang_target - self._lang_pos
+        if abs(distance) < 0.01:
+            self._lang_pos = float(self._lang_target)
         else:
-            # Click on Beenden button
-            self._hide_context_menu()
-            self._quit_action()
+            self._lang_pos += distance * (1.0 - math.exp(-elapsed / LANG_SCROLL_SEC))
 
-    # ── Language Pill ────────────────────────────────────────────────
-    def _show_lang_pill(self):
-        lx = self._anchor_x - WIN_WIDTH_MAX - 8 - self._lang_pill_w
-        ly = self._anchor_y + (WIN_HEIGHT - self._lang_pill_h) // 2
-        try:
-            self._lang_win.geometry(f"{self._lang_pill_w}x{self._lang_pill_h}+{lx}+{ly}")
-            self._lang_win.deiconify()
-            self._lang_win.lift()
-            self._lang_win.attributes("-alpha", self._theme["alpha"])
-            self._lang_visible = True
-            self._draw_lang_pill()
-        except tk.TclError:
-            pass
+        self._place_menu()
+        for pill in self._menu_pills:
+            pill.update()
 
-    def _hide_lang_pill(self):
-        try:
-            self._lang_win.withdraw()
-        except tk.TclError:
-            pass
-        self._lang_visible = False
+    # ── Off button ──────────────────────────────────────────────────
+    def _draw_power(self, pill):
+        pill.draw_icon(self._power_images)
 
-    def _draw_lang_pill(self):
-        c = self._lang_canvas
-        c.delete("all")
-        w  = self._lang_pill_w
-        h  = self._lang_pill_h
-        cy = h // 2
-        theme = self._theme
-        transparent = theme["transparent"]
+    def _on_power_click(self, _event):
+        self._quit_action()
 
-        r = LANG_PILL_RADIUS
-        x1, y1, x2, y2 = 1, 1, w - 1, h - 1
-        pts = [
-            x1+r, y1, x2-r, y1, x2, y1,
-            x2, y1+r, x2, y2-r, x2, y2,
-            x2-r, y2, x1+r, y2, x1, y2,
-            x1, y2-r, x1, y1+r, x1, y1,
-        ]
+    # ── Language ────────────────────────────────────────────────────
+    def _draw_language(self, pill):
+        """The selected language; while scrolling the next one follows."""
+        middle = MENU_PILL_SIZE // 2
+        first = math.floor(self._lang_pos)
+        for i in (first, first + 1):
+            offset = i - self._lang_pos
+            if abs(offset) < 1.0:
+                pill.canvas.create_text(
+                    middle, middle + round(offset * LANG_ROW_HEIGHT),
+                    text=LANGUAGES[i % len(LANGUAGES)][0].capitalize(),
+                    fill=self._blend(self._theme["text_active"], self._theme["bg"], abs(offset)),
+                    font=("Segoe UI", 11), anchor="center",
+                )
 
-        # 1. Pill background (no border yet)
-        c.create_polygon(pts, fill=theme["bg"], outline="", smooth=True)
+    def _on_language_click(self, event):
+        # Left half = previous, right half = next
+        self._turn_language(-1 if event.x < MENU_PILL_SIZE // 2 else 1)
 
-        # 2. Abbreviation text — sequential animation: phase 1 old exits, phase 2 new enters
-        lang_code = LANGUAGES[self._lang_idx][0]
-        lang_abbr = lang_code.capitalize()
-        lang_t = min(1.0, (time.time() - self._lang_anim_start) / self._lang_anim_dur)
-        SLIDE  = cy - 3
-        font   = ("Segoe UI", 11)
-
-        if lang_t < 0.5:
-            t2    = lang_t * 2.0
-            ease  = 1.0 - (1.0 - t2) ** 3
-            old_y = cy - int(self._lang_anim_dir * SLIDE * ease)
-            c.create_text(w // 2, old_y,
-                          text=self._lang_anim_prev_code.capitalize(),
-                          fill=theme["text_active"], font=font, anchor="center")
-        elif lang_t < 1.0:
-            t2    = (lang_t - 0.5) * 2.0
-            ease  = 1.0 - (1.0 - t2) ** 3
-            new_y = cy + int(self._lang_anim_dir * SLIDE * (1.0 - ease))
-            c.create_text(w // 2, new_y,
-                          text=lang_abbr,
-                          fill=theme["text_active"], font=font, anchor="center")
-        else:
-            c.create_text(w // 2, cy,
-                          text=lang_abbr,
-                          fill=theme["text_active"], font=font, anchor="center")
-
-        # 3. Transparent masks at top and bottom to clip text overflow
-        c.create_rectangle(0, 0, w, 3, fill=transparent, outline="")
-        c.create_rectangle(0, h - 3, w, h, fill=transparent, outline="")
-
-        # 4. Border drawn last so the masks don't overwrite it
-        c.create_polygon(pts, fill="", outline=theme["border"],
-                         width=BORDER_WIDTH, smooth=True)
-
-    def _on_lang_motion(self, event):
-        pass  # no hover UI without arrows
-
-    def _on_lang_leave(self, event):
-        pass  # no hover UI without arrows
-
-    def _on_lang_click(self, event):
-        if event.x < self._lang_pill_w // 2:
-            self._set_language(self._lang_idx - 1)   # left half = previous
-        else:
-            self._set_language(self._lang_idx + 1)   # right half = next
-
-    def _on_lang_scroll(self, event):
-        if event.delta > 0:
-            self._set_language(self._lang_idx - 1)
-        else:
-            self._set_language(self._lang_idx + 1)
-
-    def _set_language(self, idx: int):
-        new_idx = idx % len(LANGUAGES)
-        if new_idx == self._lang_idx:
+    def _on_scroll(self, event):
+        """Mouse wheel anywhere on the overlay: change the language."""
+        if self._exit_anim:
             return
-        n = len(LANGUAGES)
-        diff = (new_idx - self._lang_idx) % n
-        self._lang_anim_dir   = +1 if diff <= n // 2 else -1
-        self._lang_anim_prev_code = LANGUAGES[self._lang_idx][0]
-        self._lang_anim_start = time.time()
-        self._lang_idx = new_idx
+        # Touchpads send many small steps: add them up to whole notches
+        if self._scroll_rest * event.delta < 0:
+            self._scroll_rest = 0            # direction changed
+        self._scroll_rest += event.delta
+        notches = int(self._scroll_rest / WHEEL_NOTCH)
+        if notches == 0:
+            return
+        self._scroll_rest -= notches * WHEEL_NOTCH
+        if not self._menu_visible or self._menu_close_at is not None:
+            self._show_menu(stay=MENU_SCROLL_STAY)   # never change it unseen
+        self._turn_language(-notches)
+
+    def _turn_language(self, steps: int):
+        self._lang_target += steps
         if self._on_language_change:
-            self._on_language_change(LANGUAGES[new_idx][0])
-
-    def _set_model(self, model_size: str):
-        new_target = 1 if model_size == "medium" else 0
-        if new_target == self._toggle_target:
-            return
-        self._toggle_anim_from  = self._toggle_pos
-        self._toggle_anim_start = time.time()
-        self._toggle_target     = new_target
-        if self._on_model_change:
-            self._on_model_change(model_size)
+            self._on_language_change(LANGUAGES[self._lang_target % len(LANGUAGES)][0])
 
     def _quit_action(self):
         """Start the collapse animation; shutdown fires 0.5s after bar is fully retracted."""
         self._hide_notification_immediately()
-        self._hide_context_menu()
+        self._hide_menu()
         self._exit_anim = True
         self.minimize()
 
@@ -1299,200 +1119,48 @@ class OverlayUI:
         try:
             self.root.withdraw()
             self._notif_win.withdraw()
-            self._menu_win.withdraw()
-            self._lang_win.withdraw()
+            for pill in self._menu_pills:
+                pill.hide()
         except tk.TclError:
             pass
         if self._on_quit:
             self._on_quit()
 
-    def _draw_menu_content(self):
-        """Redraw the context menu pill canvas."""
-        c = self._menu_canvas
-        c.delete("all")
-        w  = self._menu_width
-        h  = self._menu_height
-        cy = h // 2
-        theme = self._theme
-
-        # Pill background
-        self._create_menu_round_rect(
-            1, 1, w - 1, h - 1,
-            radius=WIN_NOTIF_RADIUS,
-            fill=theme["bg"],
-            outline=theme["border"],
-            width=BORDER_WIDTH,
-        )
-
-        def hover_color(base, t, target=None):
-            """Interpoliert hex-Farbe base → target (Standard: text_active) mit Faktor t."""
-            if t < 0.01:
-                return base
-            a = (target or theme["text_active"]).lstrip('#')
-            b = base.lstrip('#')
-            r = int(int(b[0:2],16) + (int(a[0:2],16) - int(b[0:2],16)) * t)
-            g = int(int(b[2:4],16) + (int(a[2:4],16) - int(b[2:4],16)) * t)
-            v = int(int(b[4:6],16) + (int(a[4:6],16) - int(b[4:6],16)) * t)
-            return f"#{r:02x}{g:02x}{v:02x}"
-
-        # ── "Small" label ────────────────────────────────────────────
-        if self._toggle_target == 0:   # Small aktiv → grüner Tint auf Hover
-            _small_fill = hover_color(theme["text_active"], self._menu_hover_small * 0.25, target=theme["idle"])
-        else:                           # Small inaktiv → statisch
-            _small_fill = theme["text_dim"]
-        c.create_text(
-            self._menu_small_lx, cy,
-            text="Small",
-            fill=_small_fill,
-            font=("Segoe UI", 9),
-            anchor="w",
-        )
-
-        # ── Toggle (PIL-gerenderter Track + Knob mit Antialiasing) ──
-        tx = self._menu_toggle_x
-        ty = cy - TOGGLE_TRACK_H // 2
-
-        track_img = self._toggle_img_on if self._toggle_target == 1 else self._toggle_img_off
-        c.create_image(tx, ty, anchor="nw", image=track_img)
-
-        travel  = TOGGLE_TRACK_W - TOGGLE_KNOB_D - TOGGLE_PAD * 2
-        knob_cx = int(tx + TOGGLE_PAD + TOGGLE_KNOB_D // 2 + travel * self._toggle_pos)
-        P       = self._toggle_knob_pad
-        extra_w = int(self._toggle_knob_stretch * self._toggle_knob_max_extra)
-        extra_w = max(0, min(extra_w, self._toggle_knob_max_extra))
-
-        # Stretch niemals über den Track-Rand hinaus
-        track_right = tx + TOGGLE_TRACK_W - TOGGLE_PAD
-        track_left  = tx + TOGGLE_PAD
-        if self._toggle_drag_dir >= 0:
-            # Stretch nach rechts: rechter Rand des Knobs = knob_cx + D//2 + extra_w
-            max_right = track_right - (knob_cx + TOGGLE_KNOB_D // 2)
-            extra_w   = max(0, min(extra_w, max_right))
-            img_x     = knob_cx - TOGGLE_KNOB_D // 2 - P
-        else:
-            # Stretch nach links: linker Rand = knob_cx - D//2 - extra_w
-            max_left = (knob_cx - TOGGLE_KNOB_D // 2) - track_left
-            extra_w  = max(0, min(extra_w, max_left))
-            Wk       = TOGGLE_KNOB_D + extra_w
-            img_x    = knob_cx + TOGGLE_KNOB_D // 2 - Wk - P
-
-        knob_img = self._toggle_knob_imgs[extra_w]
-        c.create_image(img_x, cy - TOGGLE_KNOB_D // 2 - P, anchor="nw", image=knob_img)
-
-        # ── "Medium" label ───────────────────────────────────────────
-        if self._toggle_target == 1:   # Medium aktiv → grüner Tint auf Hover
-            _medium_fill = hover_color(theme["text_active"], self._menu_hover_medium * 0.35, target=theme["idle"])
-        else:                           # Medium inaktiv → statisch
-            _medium_fill = theme["text_dim"]
-        c.create_text(
-            self._menu_medium_lx, cy,
-            text="Medium",
-            fill=_medium_fill,
-            font=("Segoe UI", 9),
-            anchor="w",
-        )
-
-        # ── Vertical divider ─────────────────────────────────────────
-        dvx = self._menu_divider_x
-        c.create_line(dvx, 7, dvx, h - 7, fill=theme["border"], width=1)
-
-        # ── Beenden button ───────────────────────────────────────────
-        c.create_text(
-            self._menu_btn_cx, cy,
-            text="Beenden",
-            fill=hover_color(theme["text_active"], self._menu_hover_beenden * 0.35,
-                             target=theme["idle"]),
-            font=("Segoe UI", 9),
-            anchor="center",
-        )
-
-    def _create_menu_round_rect(self, x1, y1, x2, y2, radius=18, **kwargs):
-        points = [
-            x1+radius, y1, x2-radius, y1, x2, y1,
-            x2, y1+radius, x2, y2-radius, x2, y2,
-            x2-radius, y2, x1+radius, y2, x1, y2,
-            x1, y2-radius, x1, y1+radius, x1, y1
-        ]
-        return self._menu_canvas.create_polygon(points, smooth=True, **kwargs)
+    @staticmethod
+    def _blend(base: str, target: str, t: float) -> str:
+        """Mix two hex colours: t=0 → base, t=1 → target."""
+        b, a = ([int(c[i:i + 2], 16) for i in (1, 3, 5)] for c in (base, target))
+        return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(b, a))
 
     # ── Public API ──────────────────────────────────────────────────
-    def update_volume(self, rms: float):
-        self._volume = max(0.0, min(1.0, rms * 8.0))
+    def update_levels(self, frames: list):
+        """Queue voice levels (see voice_levels.py), one entry per FRAME_SEC."""
+        now = time.time()
+        due = max(now, self._level_frames[-1][0] + FRAME_SEC) if self._level_frames else now
+        if due - now > 0.3:              # display fell behind: catch up
+            self._level_frames.clear()
+            due = now
+        for levels in frames:
+            self._level_frames.append((due, levels))
+            due += FRAME_SEC
 
     def update_status(self, status: str):
         self._status = status
 
     def set_recording(self, recording: bool):
         self._recording = recording
+        self._level_frames.clear()
+        self._levels = [0.0] * BAND_COUNT
 
     def set_busy(self, busy: bool):
         """Set external busy flag (e.g. to keep the UI open while typing)."""
         self._is_busy = busy
 
-    def set_selected_model(self, model_size: str):
-        """Update the toggle to reflect model_size without firing the callback."""
-        self._toggle_target = 1 if model_size == "medium" else 0
-        self._toggle_pos    = float(self._toggle_target)
-        if self._menu_visible:
-            self._draw_menu_content()
-
-    def set_selected_language(self, language: str):
-        """Update the language display without firing the callback."""
-        lang_codes = [code for code, _ in LANGUAGES]
-        if language in lang_codes:
-            self._lang_idx = lang_codes.index(language)
-
     def update(self):
         self.root.update_idletasks()
         self.root.update()
 
-    # ── Audio feedback ──────────────────────────────────────────────
-    @staticmethod
-    def _make_click(sr: int, duration: float,
-                    noise_decay: float, tone_hz: float, tone_decay: float,
-                    noise_mix: float, seed: int) -> np.ndarray:
-        """Mechanical click = noise snap + tonal body, both with exponential decay."""
-        n   = int(duration * sr)
-        t   = np.linspace(0, duration, n, endpoint=False, dtype=np.float32)
-        rng = np.random.RandomState(seed)
-        snap = rng.randn(n).astype(np.float32) * np.exp(-t * noise_decay)
-        body = np.sin(2 * np.pi * tone_hz * t)  * np.exp(-t * tone_decay)
-        raw  = snap * noise_mix + body * (1.0 - noise_mix)
-        return (raw / np.max(np.abs(raw)) * 0.5).astype(np.float32)
-
-    def play_start_sound(self):
-        """Mechanical click on recording start — 9 ms."""
-        if not self._click_sounds_enabled:
-            return
-        try:
-            signal = self._make_click(
-                sr=44100, duration=0.009,
-                noise_decay=850, tone_hz=1000, tone_decay=420,
-                noise_mix=0.78, seed=1,
-            )
-            sd.play(signal, samplerate=44100)
-        except Exception as e:
-            logger.warning("play_start_sound failed: %s", e)
-
-    def play_stop_sound(self):
-        """Mechanical click on recording stop — 11 ms."""
-        if not self._click_sounds_enabled:
-            return
-        try:
-            signal = self._make_click(
-                sr=44100, duration=0.011,
-                noise_decay=650, tone_hz=700, tone_decay=300,
-                noise_mix=0.72, seed=2,
-            )
-            sd.play(signal, samplerate=44100)
-        except Exception as e:
-            logger.warning("play_stop_sound failed: %s", e)
-
     def destroy(self):
-        try:
-            self._menu_win.destroy()
-        except tk.TclError:
-            pass
         try:
             self._notif_win.destroy()
         except tk.TclError:

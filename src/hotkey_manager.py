@@ -16,14 +16,25 @@
 """
 hotkey_manager.py — Global hotkey detection for recording control.
 
-Supports:
-  • Hold-to-talk:  Hold  Shift + Win        → record while held
+Supports (hotkey: Shift + Win):
+  • Hold-to-talk:   Hold both keys        → record while held
+  • Tap-to-toggle:  Tap both keys briefly → start, tap again → stop
+
+Windows shortcuts that merely contain Shift + Win (e.g. Win+Shift+S) must not
+trigger Silicant.  The hotkey is therefore confirmed only once the keys are
+released again or have been held for CONFIRM_DELAY without a further key:
+
+  on_prepare  Shift + Win went down — may still turn into a shortcut
+  on_start    confirmed: this really is the Silicant hotkey
+  on_cancel   a further key was pressed: it was a shortcut, drop everything
+  on_stop     recording finished normally
 
 Uses pynput's keyboard Listener running on its own thread.
 Integrates with asyncio via loop.call_soon_threadsafe().
 """
 
 import asyncio
+import ctypes
 import threading
 import time
 
@@ -46,19 +57,54 @@ except ImportError:
 
 logger = get_logger(__name__)
 
+# ── Timing (seconds) ────────────────────────────────────────────────────
+CONFIRM_DELAY   = 0.25  # Held this long without a further key → hotkey confirmed
+TAP_THRESHOLD   = 0.4   # Released earlier than this → toggle mode
+SHORTCUT_WINDOW = 1.5   # A further key within this time still cancels a hold
+STALE_AFTER     = 1.0   # Older key-down events are verified before being trusted
+
+# ── Keys ────────────────────────────────────────────────────────────────
+HOTKEY    = frozenset({"shift", "win"})
+MODIFIERS = frozenset({"shift", "win", "ctrl", "alt"})
+
+_VK_CODES = {"shift": (0x10,), "win": (0x5B, 0x5C), "ctrl": (0x11,), "alt": (0x12,)}
+_VK_L = 0x4C
+
+# ── States ──────────────────────────────────────────────────────────────
+IDLE          = "idle"
+PENDING_START = "pending_start"  # Hotkey down, not confirmed yet
+HOLD          = "hold"           # Recording while the keys are held
+TOGGLE        = "toggle"         # Recording hands-free
+PENDING_STOP  = "pending_stop"   # Hotkey down again during TOGGLE, not confirmed yet
+
+_user32 = ctypes.WinDLL("user32")
+_user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_user32.GetAsyncKeyState.restype = ctypes.c_short
+
+
+def _is_physically_down(name: str) -> bool:
+    """Ask Windows whether a modifier key is held down right now."""
+    return any(_user32.GetAsyncKeyState(vk) & 0x8000 for vk in _VK_CODES[name])
+
 
 class HotkeyManager:
     """
-    Listens for global hotkey combinations and fires callbacks.
+    Listens for the global hotkey and fires callbacks.
 
     Parameters
     ----------
     loop : asyncio.AbstractEventLoop
         The main asyncio event loop (used for thread-safe callback dispatch).
     on_start : callable
-        Called (on the event loop) when recording should start.
+        Called (on the event loop) when the hotkey is confirmed.
     on_stop : callable
         Called (on the event loop) when recording should stop.
+    on_prepare : callable
+        Called (on the event loop) as soon as the hotkey goes down, before it
+        is confirmed.  Always followed by either on_start or on_cancel.
+    on_cancel : callable
+        Called (on the event loop) when the hotkey turned out to be part of
+        another shortcut.  May also follow on_start (see SHORTCUT_WINDOW).
     """
 
     def __init__(
@@ -66,6 +112,8 @@ class HotkeyManager:
         loop: asyncio.AbstractEventLoop,
         on_start=None,
         on_stop=None,
+        on_prepare=None,
+        on_cancel=None,
     ):
         if loop is None:
             raise ValueError("[HotkeyManager] Event loop must not be None")
@@ -73,21 +121,20 @@ class HotkeyManager:
         self._loop = loop
         self._on_start = on_start
         self._on_stop = on_stop
+        self._on_prepare = on_prepare
+        self._on_cancel = on_cancel
 
-        # Protects _pressed and all derived state variables against concurrent
-        # press/release callbacks (pynput serialises events in practice, but
-        # the documentation does not guarantee it).
+        # Protects all state below: key events arrive on the listener thread,
+        # confirmations on a timer thread.
         self._lock = threading.Lock()
 
-        # Currently pressed modifier keys
-        self._pressed: set = set()
+        # Modifier keys that are down → time of their latest key-down event
+        self._pressed: dict[str, float] = {}
 
-        # State tracking
-        self._recording = False          # Current recording state
-        self._hold_mode_active = False   # True while physical keys are being held
-        self._toggle_mode_active = False # True if we are in toggle-to-talk mode
-        self._press_start_time = 0.0     # Time when hotkey was achieved
-        self._tap_threshold = 0.4        # Max duration for a "tap" (seconds)
+        self._state = IDLE
+        self._combo_down = False        # True from hotkey down until one key is released
+        self._press_start_time = 0.0    # When the hotkey went down
+        self._confirm_timer: threading.Timer | None = None
 
         self._listener: keyboard.Listener | None = None
 
@@ -114,55 +161,149 @@ class HotkeyManager:
             return "unknown"
 
     # ── Listener callbacks ──────────────────────────────────────────
-    def _on_press(self, key):
+    def _on_press(self, key, injected=False):
         try:
             with self._lock:
                 norm = self._normalise(key)
-                self._pressed.add(norm)
 
-                # ── Hotkey Logic: Shift + Win ───────────────────────────
-                if {"shift", "win"}.issubset(self._pressed):
-                    if self._toggle_mode_active:
-                        # If already in toggle mode, this second press stops it
-                        self._toggle_mode_active = False
-                        self._recording = False
-                        self._fire(self._on_stop)
-                        logger.info("Toggle tap — recording stopped")
-                    elif not self._recording:
-                        # Start initial recording (could become Hold or Toggle)
-                        self._hold_mode_active = True
-                        self._recording = True
-                        self._press_start_time = time.time()
-                        self._fire(self._on_start)
-                        logger.info("Recording started (Hold/Toggle pending)")
+                if norm in MODIFIERS:
+                    self._pressed[norm] = time.monotonic()
+
+                if norm in HOTKEY:
+                    # _combo_down also filters the keyboard's auto-repeat
+                    if not self._combo_down and HOTKEY <= self._pressed.keys():
+                        self._hotkey_down(norm)
+                    return
+
+                # Any other key.  Text typed by Silicant itself arrives here as
+                # well (flagged as injected) and must not count as a key press.
+                if injected:
+                    return
+
+                if self._combo_down:
+                    self._other_key_during_hotkey(norm)
+
+                if "win" in self._pressed and getattr(key, "vk", None) == _VK_L:
+                    # Win+L locks the PC: the lock screen swallows the releases,
+                    # so the keys would be remembered as pressed forever.
+                    self._pressed.clear()
+                    if self._combo_down:
+                        self._combo_down = False
+                        self._hotkey_up()
 
         except Exception as e:
             logger.error("Error in _on_press: %s", e, exc_info=True)
 
-    def _on_release(self, key):
+    def _on_release(self, key, injected=False):
         try:
             with self._lock:
                 norm = self._normalise(key)
+                self._pressed.pop(norm, None)
 
-                # ── Release Logic ───────────────────────────────────────
-                if self._hold_mode_active and norm in ("shift", "win"):
-                    duration = time.time() - self._press_start_time
-                    self._hold_mode_active = False
-
-                    if duration < self._tap_threshold:
-                        # Quick release: keep recording in toggle mode
-                        self._toggle_mode_active = True
-                        logger.info("Tap detected (%.2fs) — entered Toggle mode", duration)
-                    else:
-                        # Long press: stop recording on release
-                        self._recording = False
-                        self._fire(self._on_stop)
-                        logger.info("Hold released (%.2fs) — recording stopped", duration)
-
-                self._pressed.discard(norm)
+                if norm in HOTKEY and self._combo_down:
+                    self._combo_down = False
+                    self._hotkey_up()
 
         except Exception as e:
             logger.error("Error in _on_release: %s", e, exc_info=True)
+
+    # ── State machine (always called while self._lock is held) ──────
+    def _hotkey_down(self, last_key: str):
+        """Both hotkey keys are down for the first time since the last release."""
+        now = time.monotonic()
+
+        # The release of a key can be missed (lock screen, admin windows).  If the
+        # other key went down long ago, ask Windows whether it really still is.
+        # Recent events are trusted: a quick tap may already be over by now.
+        for name in HOTKEY - {last_key}:
+            if now - self._pressed[name] > STALE_AFTER and not _is_physically_down(name):
+                logger.info("Ignoring stale '%s' key (release was missed)", name)
+                del self._pressed[name]
+                return
+
+        self._combo_down = True
+
+        # Ctrl/Alt held as well → a different shortcut (e.g. Ctrl+Win+Shift+B)
+        for name in ("ctrl", "alt"):
+            if name in self._pressed:
+                if _is_physically_down(name):
+                    logger.info("Hotkey ignored — '%s' is held as well", name)
+                    return
+                del self._pressed[name]
+
+        self._press_start_time = now
+        if self._state == IDLE:
+            self._state = PENDING_START
+            self._fire(self._on_prepare)
+            self._start_confirm_timer()
+        elif self._state in (TOGGLE, HOLD):
+            # HOLD is only possible here if the release was missed
+            self._state = PENDING_STOP
+            self._start_confirm_timer()
+
+    def _hotkey_up(self):
+        """One of the hotkey keys was released."""
+        # Released before the timer fired: a tap, no other key was involved
+        self._confirm()
+
+        if self._state == HOLD:
+            duration = time.monotonic() - self._press_start_time
+            if duration < TAP_THRESHOLD:
+                self._state = TOGGLE
+                logger.info("Tap detected (%.2fs) — entered Toggle mode", duration)
+            else:
+                self._state = IDLE
+                self._fire(self._on_stop)
+                logger.info("Hold released (%.2fs) — recording stopped", duration)
+
+    def _confirm(self):
+        """No further key was pressed: this is the Silicant hotkey."""
+        self._cancel_confirm_timer()
+        if self._state == PENDING_START:
+            self._state = HOLD
+            self._fire(self._on_start)
+            logger.info("Recording started (Hold/Toggle pending)")
+        elif self._state == PENDING_STOP:
+            self._state = IDLE
+            self._fire(self._on_stop)
+            logger.info("Toggle tap — recording stopped")
+
+    def _other_key_during_hotkey(self, name: str):
+        """Shift + Win is held and a further key goes down: another shortcut."""
+        if self._state == PENDING_STOP:
+            # e.g. a screenshot while dictating hands-free — keep recording
+            self._cancel_confirm_timer()
+            self._state = TOGGLE
+            logger.info("Other shortcut — recording continues")
+        elif self._state == PENDING_START or (
+            self._state == HOLD
+            and time.monotonic() - self._press_start_time < SHORTCUT_WINDOW
+        ):
+            self._cancel_confirm_timer()
+            self._state = IDLE
+            self._fire(self._on_cancel)
+            logger.info("Other shortcut — recording cancelled")
+        # Later than SHORTCUT_WINDOW: the user is dictating, so a key pressed by
+        # accident must not throw away what was said.
+
+    # ── Confirmation timer ──────────────────────────────────────────
+    def _start_confirm_timer(self):
+        self._cancel_confirm_timer()
+        timer = threading.Timer(CONFIRM_DELAY, lambda: self._on_confirm_timer(timer))
+        timer.daemon = True
+        self._confirm_timer = timer
+        timer.start()
+
+    def _cancel_confirm_timer(self):
+        if self._confirm_timer is not None:
+            self._confirm_timer.cancel()
+            self._confirm_timer = None
+
+    def _on_confirm_timer(self, timer):
+        """Runs on the timer thread."""
+        with self._lock:
+            if timer is self._confirm_timer:   # not cancelled in the meantime
+                self._confirm()
 
     # ── Helpers ─────────────────────────────────────────────────────
     def _fire(self, callback):
@@ -196,6 +337,8 @@ class HotkeyManager:
 
     def stop(self):
         """Stop the listener."""
+        with self._lock:
+            self._cancel_confirm_timer()
         try:
             if self._listener is not None:
                 self._listener.stop()
@@ -206,4 +349,4 @@ class HotkeyManager:
 
     @property
     def is_recording(self) -> bool:
-        return self._recording
+        return self._state in (HOLD, TOGGLE, PENDING_STOP)

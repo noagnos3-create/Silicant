@@ -45,7 +45,7 @@ except Exception:
 
 from logger import get_logger, TRANSCRIBED, _LOG_FILE
 from audio_recorder import AudioRecorder
-from transcriber import Transcriber
+from transcriber import MODEL_ID, MODEL_LABEL, StreamSession, Transcriber
 from text_injector import TextInjector
 from hotkey_manager import HotkeyManager
 from overlay_ui import OverlayUI
@@ -80,7 +80,14 @@ def _register_autostart() -> None:
 
     Der Eintrag lautet:  "C:\\...\\Silicant.exe" --autostart
     Das Flag --autostart ermöglicht beim nächsten Start die 5-s-Verzögerung.
+
+    Gilt nur für die fertige EXE. Beim Start aus dem Quellcode wäre
+    sys.executable die python.exe — der Eintrag wäre kaputt und würde den
+    einer installierten Silicant.exe überschreiben.
     """
+    if not getattr(sys, "frozen", False):
+        logger.info("Running from source — autostart left untouched")
+        return
     try:
         exe = sys.executable  # Im PyInstaller-Build: Pfad zur Silicant.exe
         value = f'"{exe}" {_AUTOSTART_ARG}'
@@ -102,7 +109,12 @@ def _unregister_autostart() -> None:
 
     Wird aufgerufen wenn der Benutzer die App manuell beendet,
     damit sie beim nächsten Login nicht unerwünscht neu startet.
+
+    Beim Start aus dem Quellcode passiert nichts, sonst würde der Eintrag
+    einer installierten Silicant.exe gelöscht.
     """
+    if not getattr(sys, "frozen", False):
+        return
     try:
         key = winreg.OpenKey(
             winreg.HKEY_CURRENT_USER,
@@ -118,6 +130,8 @@ def _unregister_autostart() -> None:
     except Exception as e:
         logger.warning("Could not unregister autostart: %s", e)
 
+
+MODEL_INFO_SEC = 1.3   # how long "… geladen" is shown
 
 # Path to bundled resources (icons, images) embedded in the EXE.
 # In dev: directory of this .py file.
@@ -143,35 +157,22 @@ class SilicantApp:
 
         self._audio_queue: asyncio.Queue = asyncio.Queue()
         self._transcribe_task: asyncio.Task | None = None
+        self._session: StreamSession | None = None   # Current or most recent recording
+        self._awaiting_confirm = False               # Hotkey down, not confirmed yet
+        self._deferred_mic_error: str | None = None  # Mic error during that time
+        self._mic_error_visible = False
         self._shutting_down = False
         self._was_minimized = False
-        self._model_reloading = False
-        # ctranslate2's CUDA destructor crashes on Windows when __del__ is called
-        # during normal operation.  Old model objects are parked here after their
-        # VRAM has been freed via unload_model(); the empty shells stay alive until
-        # Python shuts down, at which point CUDA itself tears down and __del__ is safe.
-        self._model_graveyard: list = []
 
         # ── Modules ─────────────────────────────────────────────────
-        # Determine initial model for the toggle (before UI creation)
-        _ui_initial_model = (
-            "medium"
-            if device_config.is_first_launch()
-            else device_config.get_selected_model()
-        )
         _ui_initial_language = device_config.get_selected_language()
-        _ui_initial_sounds   = device_config.get_click_sounds_enabled()
 
         # UI (must be created first — tkinter root is needed)
         try:
             self.ui = OverlayUI(
                 on_quit=self._user_initiated_quit,
-                on_model_change=self._on_model_change,
                 on_language_change=self._on_language_change,
-                on_sound_toggle=self._on_sound_toggle,
-                initial_model=_ui_initial_model,
                 initial_language=_ui_initial_language,
-                initial_sounds_enabled=_ui_initial_sounds,
             )
         except Exception as e:
             logger.error("Failed to create overlay UI: %s", e, exc_info=True)
@@ -190,7 +191,6 @@ class SilicantApp:
                 on_final=self._on_final,
                 on_status=self._on_status,
                 on_error=self._on_transcriber_error,
-                model_size=_ui_initial_model,
                 language=_ui_initial_language,
             )
         except Exception as e:
@@ -202,7 +202,7 @@ class SilicantApp:
             self.recorder = AudioRecorder(
                 loop=self._loop,
                 audio_queue=self._audio_queue,
-                on_volume=self._on_volume,
+                on_levels=self._on_levels,
                 on_error=self._on_mic_error,
                 on_ready=self._on_mic_ready,
             )
@@ -216,6 +216,8 @@ class SilicantApp:
                 loop=self._loop,
                 on_start=self._start_recording,
                 on_stop=self._stop_recording,
+                on_prepare=self._prepare_recording,
+                on_cancel=self._cancel_recording,
             )
         except Exception as e:
             logger.error("Failed to create hotkey manager: %s", e, exc_info=True)
@@ -224,23 +226,34 @@ class SilicantApp:
         logger.info("All modules initialized")
 
     # ── Callbacks ───────────────────────────────────────────────────
-    def _on_volume(self, rms: float):
-        """Forward volume level to the overlay UI."""
+    def _on_levels(self, frames: list):
+        """Forward the voice levels to the overlay UI."""
         try:
-            self.ui.update_volume(rms)
+            self.ui.update_levels(frames)
         except Exception as e:
-            logger.warning("_on_volume error: %s", e)
+            logger.warning("_on_levels error: %s", e)
 
     def _on_mic_error(self, msg: str):
+        """Called by the recorder when the microphone is unavailable."""
+        if self._awaiting_confirm:
+            self._deferred_mic_error = msg   # shown once the hotkey is confirmed
+        elif self._session_active:
+            self._show_mic_error(msg)
+
+    def _show_mic_error(self, msg: str):
         """Show a persistent notification when the microphone is unavailable."""
         try:
             self.ui.show_notification(msg, persistent=True)
+            self._mic_error_visible = True
         except Exception as e:
-            logger.warning("_on_mic_error: failed to show notification: %s", e)
+            logger.warning("_show_mic_error: failed to show notification: %s", e)
 
     def _on_mic_ready(self):
         """Hide the mic-error notification once the microphone opens successfully."""
+        if not self._mic_error_visible:
+            return   # never hide unrelated notifications (e.g. "Modell wird geladen")
         try:
+            self._mic_error_visible = False
             self.ui.hide_notification()
         except Exception as e:
             logger.warning("_on_mic_ready: failed to hide notification: %s", e)
@@ -280,198 +293,146 @@ class SilicantApp:
         device_config.save_language_selection(language)
         logger.info("Language changed to: %s", language)
 
-    def _on_sound_toggle(self, enabled: bool):
-        """Called when the user toggles click sounds via the mic icon in the settings menu."""
-        device_config.save_click_sounds_enabled(enabled)
-        logger.info("Click sounds %s", "enabled" if enabled else "disabled")
-
-    def _on_model_change(self, model_size: str):
-        """Called when the user flips the model toggle in the overlay UI."""
-        if self.recorder.is_recording:
-            # Revert toggle — cannot switch while recording
-            self.ui.set_selected_model(device_config.get_selected_model())
-            self.ui.show_notification(
-                "Nicht während Aufnahme wechselbar",
-                duration=2.5, kind="info",
-            )
-            return
-        if self._model_reloading:
-            # Reload already in progress — revert toggle
-            self.ui.set_selected_model(device_config.get_selected_model())
-            return
-        logger.info("Model change requested: %s", model_size)
-        self._loop.create_task(self._reload_model_async(model_size))
-
-    async def _reload_model_async(self, model_size: str):
-        """Swap to a different Whisper model without crashing ctranslate2's CUDA cleanup.
-
-        The hard crash was caused by having two WhisperModels on the same CUDA
-        device simultaneously: the old model was kept alive (Option A) while the
-        new one loaded, then releasing the old one while the new was active killed
-        the process inside ctranslate2's GPU destructor.
-
-        Fix: release the old model FIRST (refcount → 0 → __del__ runs immediately
-        in CPython), then load the new one.  No gc.collect() — that was a separate
-        crash trigger in the original unload_model().
-        """
-        self._model_reloading = True
-        try:
-            self.ui.show_notification("Modell wird gewechselt", persistent=True, kind="loading")
-            self.ui.expand(auto_close=False)
-
-            # Wait for any running transcription task to finish — releasing the model
-            # while ctranslate2 is still inferring also causes a hard crash.
-            if self._transcribe_task and not self._transcribe_task.done():
-                logger.info("Waiting for pending transcription before model reload …")
-                try:
-                    await asyncio.wait_for(asyncio.shield(self._transcribe_task), timeout=15.0)
-                except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                    pass
-
-            # Soft-unload via ctranslate2's own API before releasing the Python object.
-            # Directly GC-ing a loaded CUDA WhisperModel crashes ctranslate2's __del__
-            # regardless of which thread calls it.  Calling model.model.unload_model()
-            # first frees the VRAM safely through ctranslate2's own code path; the
-            # Python object stays alive but empty, so when __del__ eventually runs
-            # there is nothing left to destroy and no crash occurs.
-            old_model = self.transcriber._model
-            self.transcriber._model = None        # remove transcriber's reference
-
-            def _soft_unload(m):
-                try:
-                    if m is not None and hasattr(m, "model"):
-                        m.model.unload_model()
-                        logger.info("ctranslate2 soft-unload complete")
-                except Exception as e:
-                    logger.warning("ctranslate2 unload_model() failed (non-fatal): %s", e)
-
-            await asyncio.to_thread(_soft_unload, old_model)
-            logger.info("Old model VRAM freed; loading new model (%s) …", model_size)
-
-            self.transcriber.set_model_size(model_size)
-
-            patience_task = self._loop.create_task(self._show_loading_patience())
-            try:
-                await asyncio.to_thread(self.transcriber.load_model)
-            except Exception as e:
-                logger.error("Failed to reload model: %s", e, exc_info=True)
-                self.ui.set_selected_model(device_config.get_selected_model())
-                self.ui.hide_notification()
-                self.ui.show_notification("Modell fehlt – neben/unter .exe ablegen", persistent=True)
-                return
-            finally:
-                patience_task.cancel()
-
-            if self.transcriber._model is None:
-                # on_error callback already showed a notification
-                self.ui.set_selected_model(device_config.get_selected_model())
-                return
-
-            device_config.save_model_selection(model_size)
-
-            # Park the old (already VRAM-freed) object in the graveyard instead of
-            # setting it to None.  ctranslate2's __del__ crashes on Windows even after
-            # unload_model(); keeping the shell alive avoids __del__ entirely.
-            self._model_graveyard.append(old_model)
-            old_model = None
-
-            model_label  = "Medium" if model_size == "medium" else "Small"
-            device_label = "GPU" if self.transcriber.device == "cuda" else "CPU"
-            INFO_DURATION = 1.3
-            self.ui.hide_notification()
-            self.ui.show_notification(
-                f"{model_label}-Modell auf {device_label} geladen",
-                persistent=False, duration=INFO_DURATION, kind="text",
-            )
-            logger.info("Model switched to %s on %s", model_size, self.transcriber.device)
-
-        except Exception as e:
-            logger.error("_reload_model_async failed: %s", e, exc_info=True)
-            try:
-                self.ui.set_selected_model(device_config.get_selected_model())
-                self.ui.hide_notification()
-                self.ui.show_notification("Modellwechsel fehlgeschlagen", duration=3.0, kind="error")
-            except Exception:
-                pass
-        finally:
-            if old_model is not None:
-                self._model_graveyard.append(old_model)
-            old_model = None
-            self._model_reloading = False
+    def _notify_model_loaded(self):
+        """Show which model runs on which device."""
+        device_label = "GPU" if self.transcriber.device == "cuda" else "CPU"
+        self.ui.hide_notification()
+        self.ui.show_notification(
+            f"{MODEL_LABEL}-Modell auf {device_label} geladen",
+            persistent=False, duration=MODEL_INFO_SEC, kind="text",
+        )
 
     # ── Recording control ───────────────────────────────────────────
-    def _start_recording(self):
-        """Begin capturing audio and start the transcription stream."""
+    # Normal recording:      prepare → start → stop
+    # Other shortcut (e.g. Win+Shift+S):  prepare → (start →) cancel
+
+    @property
+    def _session_active(self) -> bool:
+        """True while a confirmed recording is running."""
+        return self._session is not None and not self._session.stopped
+
+    def _prepare_recording(self):
+        """Hotkey went down but is not confirmed yet: open the mic silently.
+
+        Capturing starts right away so that the first words are not lost.
+        Nothing is shown or transcribed yet, because this may still
+        turn out to be a Windows shortcut such as Win+Shift+S.
+        """
         try:
+            if self.recorder.is_recording:
+                logger.warning("Already recording — ignoring prepare")
+                return
+
+            # Every recording gets its own queue. The previous recording may
+            # still be processing its last chunks and must not be disturbed.
+            self._audio_queue = asyncio.Queue()
+            self.recorder.audio_queue = self._audio_queue
+
+            self._awaiting_confirm = True
+            self._deferred_mic_error = None
+            self.recorder.start()
+
+        except Exception as e:
+            logger.error("Failed to prepare recording: %s", e, exc_info=True)
+
+    def _start_recording(self):
+        """Hotkey confirmed: show the overlay and start the transcription."""
+        try:
+            self._awaiting_confirm = False
+
+            if self._session_active:
+                logger.warning("Already recording — ignoring start")
+                return
+
             # If the UI was already open (and not just auto-expanded by a hotkey),
             # keep it open (auto_close=False).
             # If it was minimized — or only open because of a previous hotkey —
             # expand it now and collapse it again after transcription.
             self._was_minimized = self.ui.is_minimized or self.ui.is_auto_expanded
             self.ui.expand(auto_close=self._was_minimized)
-
-            if self.recorder.is_recording:
-                logger.warning("Already recording — ignoring start")
-                return
-
-            # Clear any leftover audio from the queue
-            cleared = 0
-            while not self._audio_queue.empty():
-                try:
-                    self._audio_queue.get_nowait()
-                    cleared += 1
-                except asyncio.QueueEmpty:
-                    break
-            if cleared > 0:
-                logger.info("Cleared %d leftover audio chunks", cleared)
-
-            # Cancel any leftover transcribe task from a previous session that
-            # hasn't finished yet (e.g. rapid stop → start). Without this the
-            # old task's finally-block would call set_busy(False) mid-session.
-            if self._transcribe_task and not self._transcribe_task.done():
-                logger.warning("Previous transcribe task still running — cancelling it")
-                self._transcribe_task.cancel()
-
-            self.injector.reset()
-            self.recorder.start()
             self.ui.set_recording(True)
             self.ui.set_busy(True)  # Keep expanded until finalize()
 
+            if self._deferred_mic_error:
+                self._show_mic_error(self._deferred_mic_error)
+                self._deferred_mic_error = None
+            else:
+                self.ui.hide_notification()   # clear outdated hints
+
             # Launch transcription coroutine
+            self._session = StreamSession()
             self._transcribe_task = self._loop.create_task(
-                self.transcriber.transcribe_stream(self._audio_queue)
+                self._run_session(self._session, self._audio_queue, self._transcribe_task)
             )
             logger.info("Recording session started")
-            self.ui.play_start_sound()
 
         except Exception as e:
             logger.error("Failed to start recording: %s", e, exc_info=True)
 
+    async def _run_session(self, session, audio_queue, previous_task):
+        """Transcribe one recording, after the previous one is completely done.
+
+        On a quick stop → start the previous recording may still be computing
+        its final text. Audio of the new one waits in its own queue meanwhile.
+        """
+        if previous_task is not None and not previous_task.done():
+            logger.info("Previous transcription still running — waiting for it")
+            await asyncio.wait({previous_task})
+        self.injector.reset()
+        await self.transcriber.transcribe_stream(audio_queue, session)
+
     def _stop_recording(self):
         """Stop capturing audio and finalise transcription."""
         try:
-            self.ui.play_stop_sound()
+            if not self._session_active:
+                logger.warning("No active recording — ignoring stop")
+                return
+
             self.recorder.stop()
             self.ui.set_recording(False)
 
             # Signal the transcriber to finish
-            self.transcriber.stop()
+            self._session.stop()
 
             # Wait for the transcription task to complete (final inference)
-            self._loop.create_task(self._finalize_session())
+            self._loop.create_task(
+                self._finalize_session(self._session, self._transcribe_task)
+            )
 
             logger.info("Recording session ended — final transcription in progress …")
 
         except Exception as e:
             logger.error("Error stopping recording: %s", e, exc_info=True)
 
-    async def _finalize_session(self):
+    def _cancel_recording(self):
+        """The hotkey was part of another shortcut: drop the recording silently."""
+        try:
+            self._awaiting_confirm = False
+            self._deferred_mic_error = None
+            self.recorder.stop()
+
+            # Already confirmed (keys were held a moment before the third key)?
+            # Otherwise _session still belongs to the previous recording, which
+            # has to finish undisturbed.
+            if self._session_active:
+                self.ui.set_recording(False)
+                self._session.discard()
+                self._loop.create_task(
+                    self._finalize_session(self._session, self._transcribe_task)
+                )
+
+            logger.info("Recording cancelled — hotkey was part of another shortcut")
+
+        except Exception as e:
+            logger.error("Error cancelling recording: %s", e, exc_info=True)
+
+    async def _finalize_session(self, session, transcribe_task):
         """Wait for the transcription to finish generating the final text."""
         try:
             # Wait for the transcribe coroutine to complete its final inference
-            if self._transcribe_task is not None:
+            if transcribe_task is not None:
                 try:
-                    await self._transcribe_task
+                    await transcribe_task
                 except asyncio.CancelledError:
                     logger.info("Transcription task was cancelled")
                 except Exception as e:
@@ -486,11 +447,13 @@ class SilicantApp:
             logger.error("_finalize_session error: %s", e, exc_info=True)
 
         finally:
-            # Always release the busy lock — even if something above fails.
-            self.ui.set_busy(False)
-            # If the UI was minimized before recording, collapse it again immediately.
-            if self._was_minimized:
-                self.ui.minimize()
+            # A newer recording may have started meanwhile — the UI is its now.
+            if self._session is session:
+                # Always release the busy lock — even if something above fails.
+                self.ui.set_busy(False)
+                # If the UI was minimized before recording, collapse it again immediately.
+                if self._was_minimized:
+                    self.ui.minimize()
 
     # ── Main loop ───────────────────────────────────────────────────
     def run(self):
@@ -523,17 +486,8 @@ class SilicantApp:
         logger.info("Patience notification shown (model still loading after 15 s)")
 
     async def _load_model_async(self):
-        """Load the Whisper model in a background thread.
-
-        On the very first launch the medium model is loaded, a quick speed
-        benchmark is run, and — if the device is too slow — the small model
-        is loaded instead.  The result is saved to silicant_config.json so
-        that every subsequent launch skips the benchmark entirely.
-        """
+        """Load the Whisper model in a background thread."""
         logger.info("Pre-loading model…")
-        first_launch = device_config.is_first_launch()
-
-        # ── Phase 1: load model ──────────────────────────────────────────────
         patience_task = self._loop.create_task(self._show_loading_patience())
         try:
             await asyncio.to_thread(self.transcriber.load_model)
@@ -545,60 +499,15 @@ class SilicantApp:
         finally:
             patience_task.cancel()
 
-        # ── Phase 2: first-launch benchmark ─────────────────────────────────
-        if first_launch:
-            logger.info("First launch — running speed benchmark …")
-            self.ui.show_notification(
-                "Erster Start – Gerät wird einmalig geprüft",
-                persistent=True,
-                kind="loading",
-            )
-            try:
-                rtf = await asyncio.to_thread(self.transcriber.run_speed_benchmark)
-            except Exception as e:
-                logger.error("Benchmark failed: %s", e, exc_info=True)
-                rtf = 0.0   # treat as fast enough → keep medium
-
-            if rtf > 1.3:
-                # Device too slow for medium — switch to small
-                logger.info("RTF=%.2f > 1.3 → switching to Small model", rtf)
-                await asyncio.to_thread(self.transcriber.unload_model)
-                self.transcriber.set_model_size("small")
-
-                patience_task2 = self._loop.create_task(self._show_loading_patience())
-                try:
-                    await asyncio.to_thread(self.transcriber.load_model)
-                except Exception as e:
-                    logger.error("Failed to load small model: %s", e, exc_info=True)
-                    self.ui.hide_notification()
-                    self.ui.show_notification("Modell fehlt – neben/unter .exe ablegen", persistent=True)
-                    return
-                finally:
-                    patience_task2.cancel()
-
-                device_config.save_benchmark_result("small")
-            else:
-                device_config.save_benchmark_result("medium")
-
-        # ── Phase 3: show result notification ───────────────────────────────
-        # Guard: load_model() may have failed silently (on_error called, no exception raised)
+        # load_model() may have failed silently (on_error called, no exception raised)
         if self.transcriber._model is None:
             return
 
-        model_size = self.transcriber.model_size
-        device     = self.transcriber.device
-        model_label  = "Medium" if model_size == "medium" else "Small"
-        device_label = "GPU" if device == "cuda" else "CPU"
-        device_msg   = f"{model_label}-Modell auf {device_label} geladen"
-
-        INFO_DURATION = 1.3
-
-        self.ui.hide_notification()
-        self.ui.show_notification(device_msg, persistent=False, duration=INFO_DURATION, kind="text")
-        logger.info("Ready! Model=%s Device=%s", model_size, device)
+        self._notify_model_loaded()
+        logger.info("Ready! Model=%s Device=%s", MODEL_ID, self.transcriber.device)
 
         # Bar erst nach Ablauf der Info-Notification einklappen
-        await asyncio.sleep(INFO_DURATION)
+        await asyncio.sleep(MODEL_INFO_SEC)
         self.ui.expand(auto_close=True)
 
     async def _main_loop(self):
@@ -610,14 +519,7 @@ class SilicantApp:
         """
         # Expand the bar immediately so the loading notification is visible.
         self.ui.expand(auto_close=False)
-        if device_config.is_first_launch():
-            self.ui.show_notification(
-                "Silicant richtet sich auf Ihrem Gerät ein",
-                persistent=True,
-                kind="loading",
-            )
-        else:
-            self.ui.show_notification("Modell wird geladen", persistent=True, kind="loading")
+        self.ui.show_notification("Modell wird geladen", persistent=True, kind="loading")
         self._loop.create_task(self._load_model_async())
 
         while not self._shutting_down:

@@ -14,11 +14,11 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>."""
 """
-audio_recorder.py — Real-time microphone capture with volume metering.
+audio_recorder.py — Real-time microphone capture with voice level metering.
 
 Uses sounddevice (PortAudio bundled) in callback mode to capture 16kHz mono audio.
 Pushes chunks into an asyncio.Queue for the transcriber and
-exposes RMS volume via a callback for the UI visualizer.
+exposes frequency band levels via a callback for the UI visualizer.
 
 sounddevice is preferred over PyAudio because it ships with PortAudio statically
 linked on Windows — no separate portaudio.dll installation required.
@@ -26,9 +26,9 @@ linked on Windows — no separate portaudio.dll installation required.
 
 import asyncio
 import threading
-import numpy as np
 
 from logger import get_logger
+from voice_levels import VoiceAnalyzer
 
 try:
     import sounddevice as sd
@@ -57,9 +57,9 @@ class AudioRecorder:
     ----------
     audio_queue : asyncio.Queue
         Queue that receives raw audio bytes for the transcriber.
-    on_volume : callable | None
-        Optional callback ``on_volume(rms: float)`` called on every chunk
-        with the root-mean-square volume level (0.0 – 1.0, normalised).
+    on_levels : callable | None
+        Optional callback ``on_levels(frames)`` called on every chunk with the
+        voice levels for the display (see ``voice_levels.VoiceAnalyzer``).
     on_error : callable | None
         Optional callback ``on_error(msg: str)`` called when a microphone
         error occurs (e.g. no device found).  Recovery is retried
@@ -71,7 +71,7 @@ class AudioRecorder:
         self,
         loop: asyncio.AbstractEventLoop,
         audio_queue: asyncio.Queue,
-        on_volume=None,
+        on_levels=None,
         on_error=None,
         on_ready=None,
     ):
@@ -82,7 +82,8 @@ class AudioRecorder:
 
         self._loop = loop
         self.audio_queue = audio_queue
-        self.on_volume = on_volume
+        self.on_levels = on_levels
+        self._analyzer = VoiceAnalyzer()
         self.on_error = on_error
         self.on_ready = on_ready   # Called when mic opens successfully (incl. after recovery)
 
@@ -105,16 +106,6 @@ class AudioRecorder:
             if not self._recording:
                 return
 
-            # indata[:,0] selects the mono channel → cast to float32 for RMS
-            samples = indata[:, 0].astype(np.float32)
-
-            # Compute normalised RMS (0.0 – 1.0)
-            rms = float(np.sqrt(np.mean(samples ** 2)) / 32768.0)
-
-            # Push volume to the UI (thread-safe via call_soon_threadsafe)
-            if self.on_volume is not None:
-                self._loop.call_soon_threadsafe(self.on_volume, rms)
-
             # Push raw 16-bit PCM bytes to the transcriber queue.
             # Guard against unbounded memory growth on slow CPUs: if the queue
             # already holds more than 300 chunks (~30 s of audio), drop the
@@ -128,6 +119,16 @@ class AudioRecorder:
 
         except Exception as e:
             logger.error("Error in audio callback: %s", e, exc_info=True)
+            return
+
+        # Levels for the UI. Done last and separately: a problem with the
+        # display must never cost any recorded audio.
+        if self.on_levels is not None:
+            try:
+                frames = self._analyzer.process(indata[:, 0])
+                self._loop.call_soon_threadsafe(self.on_levels, frames)
+            except Exception as e:
+                logger.warning("Voice level error: %s", e)
 
     # ── Recovery helpers (always called while self._lock is held) ───
     def _cancel_recovery(self):
@@ -186,6 +187,7 @@ class AudioRecorder:
                     blocksize=CHUNK_SIZE,
                     callback=self._audio_callback,
                 )
+                self._analyzer.reset()
                 self._recording = True
                 self._stream.start()
                 logger.info("Recording started")

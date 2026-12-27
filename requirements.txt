@@ -6,6 +6,9 @@ sounddevice==0.5.5
 pynput==1.8.1
 numpy==2.3.5
 tokenizers==0.22.2
+# Von faster-whisper benötigt, dort aber ohne Obergrenze eingetragen. Mit av 19
+# schlägt jede Transkription fehl ("unexpected keyword argument 'metadata_errors'").
+av==16.1.0
 huggingface_hub==1.5.0
 
 # CUDA-Bibliotheken für GPU-Unterstützung (ohne System-Installation)

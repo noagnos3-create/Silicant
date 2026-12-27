@@ -64,7 +64,9 @@ _LOG_FILE: Path | None = None
 
 def _cleanup_old_logs() -> None:
     """Löscht älteste Log-Dateien, wenn mehr als _MAX_LOG_FILES vorhanden sind."""
-    logs = sorted(_LOG_DIR.glob("silicant_*.log"), key=lambda p: p.stat().st_mtime)
+    # Der Dateiname enthält Datum und Uhrzeit. Nicht stat() benutzen: startet Silicant
+    # doppelt, kann die andere Instanz die Datei gerade gelöscht haben.
+    logs = sorted(_LOG_DIR.glob("silicant_*.log"), key=lambda p: p.name)
     for old in logs[:-_MAX_LOG_FILES]:
         try:
             old.unlink()

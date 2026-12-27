@@ -31,6 +31,7 @@ import wave
 from pathlib import Path
 import numpy as np
 
+import speech_filter
 from logger import get_logger, TRANSCRIBED
 
 # ── CUDA DLL preload ──────────────────────────────────────────────────────────
@@ -56,6 +57,7 @@ except Exception:
 
 try:
     from faster_whisper import WhisperModel
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
 except ImportError:
     raise ImportError(
         "faster-whisper is required. Install it with: pip install faster-whisper"
@@ -85,6 +87,15 @@ BASE = Path(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 #            In dev: directory of this .py file.
 EXE_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else BASE
 
+# MODEL_ROOTS — folders that may contain the model folder.
+#               Compiled build: only next to the executable.
+#               In dev: the project folder (next to src/), then src/ itself.
+MODEL_ROOTS = [EXE_DIR] if getattr(sys, "frozen", False) else [BASE.parent, BASE]
+
+# ── Model ────────────────────────────────────────────────────────────────
+MODEL_ID    = "large-v3-turbo"   # lies in a folder named "model-large-v3-turbo"
+MODEL_LABEL = "Large Turbo"      # name in the UI
+
 # ── Audio constants ─────────────────────────────────────────────────────
 SAMPLE_RATE = 16_000        # Hz — must match audio_recorder.py
 BYTES_PER_SAMPLE = 2        # 16-bit PCM → 2 bytes per sample
@@ -98,6 +109,27 @@ STATUS_LOADING = "loading"
 MIN_AUDIO_SEC = 1.0
 # How often to run inference while recording (seconds)
 INFERENCE_INTERVAL_SEC = 1.5
+
+
+class StreamSession:
+    """Control handle for exactly one recording.
+
+    Every recording gets its own object, so ending or discarding one
+    recording can never affect the one before or after it.
+    """
+
+    def __init__(self):
+        self.stopped = False
+        self.discarded = False
+
+    def stop(self):
+        """End the recording. Audio captured so far is still transcribed."""
+        self.stopped = True
+
+    def discard(self):
+        """End the recording and drop everything that was not emitted yet."""
+        self.discarded = True
+        self.stopped = True
 
 
 class Transcriber:
@@ -116,8 +148,6 @@ class Transcriber:
         (``idle`` / ``processing`` / ``loading``).
     language : str
         Language code for recognition (e.g. ``"de"``, ``"en"``).
-    model_size : str
-        Whisper model size to load (default ``"medium"``).
     """
 
     def __init__(
@@ -127,7 +157,6 @@ class Transcriber:
         on_status=None,
         on_error=None,
         language: str = "de",
-        model_size: str = "medium",
     ):
         self.on_partial = on_partial
         self.on_final = on_final
@@ -135,10 +164,8 @@ class Transcriber:
         self.on_error = on_error
         self.language = language
         self._model: WhisperModel | None = None
-        self._model_size: str = model_size
         self._device: str = "auto"        # Will resolve at load time
-        self._running = False
-        self._prompt_text = ""            # Keeps previous text context
+        self._session: StreamSession | None = None  # Recording being processed
         self._load_lock = threading.Lock()  # Prevents concurrent model loads
 
     # ── Model loading ───────────────────────────────────────────────
@@ -166,73 +193,24 @@ class Transcriber:
         list(segs)  # force encoder execution
         logger.info("CUDA inference verified successfully")
 
-    def _resolve_model_path(self) -> str:
-        """Find the model directory next to the executable.
+    @staticmethod
+    def find_model_dir() -> Path:
+        """Return the folder of the Whisper model.
 
-        Search order (stops at first hit):
-          1. EXE_DIR/model-{size}/  — size-specific folder (e.g. model-medium, model-small)
-          2. EXE_DIR/model/         — legacy single-model layout (backward compat)
-          3. EXE_DIR/*/model.bin    — any direct subdirectory (one level, no recursion)
-
-        Uses EXE_DIR (next to the executable) because the Whisper model is
-        too large to bundle inside the EXE — it must be placed externally.
+        The model is too large to bundle inside the EXE, so its folder lies next
+        to the executable (in dev: in the project folder). Only folders that carry
+        the model's name count: another model must never be used by accident.
         """
-        # 1. Preferred: size-specific folder (new multi-model layout)
-        size_specific = EXE_DIR / f"model-{self._model_size}"
-        if (size_specific / "model.bin").is_file():
-            logger.info("Model found at size-specific path: %s", size_specific)
-            return str(size_specific)
-
-        # 2. Legacy: fixed folder name "model" directly next to the exe
-        fixed = EXE_DIR / "model"
-        if (fixed / "model.bin").is_file():
-            logger.info("Model found at fixed path: %s", fixed)
-            return str(fixed)
-
-        # 2. Fallback: scan immediate subdirectories only (one level, no recursion)
-        candidates = [p.parent for p in EXE_DIR.glob("*/model.bin")]
-
-        if candidates:
-            preferred = [c for c in candidates if self._model_size in c.name]
-            chosen = preferred[0] if preferred else candidates[0]
-            if len(candidates) > 1:
-                logger.warning(
-                    "Multiple model directories found (shallow) — using '%s'", chosen.name
-                )
-            logger.info("Model directory resolved (shallow scan): %s", chosen)
-            return str(chosen)
-
-        # 3. Last resort: full recursive scan (original behaviour)
-        logger.warning(
-            "Shallow scan found nothing — falling back to recursive search under '%s'", EXE_DIR
+        for root in MODEL_ROOTS:
+            exact = root / f"model-{MODEL_ID}"
+            for folder in [exact, *sorted(root.glob(f"*{MODEL_ID}*"))]:
+                if (folder / "model.bin").is_file():
+                    logger.info("Model found: %s", folder)
+                    return folder
+        raise FileNotFoundError(
+            f"No folder 'model-{MODEL_ID}' containing model.bin found in: "
+            + ", ".join(str(root) for root in MODEL_ROOTS)
         )
-        candidates = [p.parent for p in EXE_DIR.rglob("model.bin")]
-
-        if not candidates:
-            raise FileNotFoundError(
-                f"No faster-whisper model found in '{EXE_DIR}'.\n"
-                "Expected: a folder named 'model' containing model.bin, "
-                "placed next to Silicant.exe.\n"
-                "Example structure:\n"
-                "  Silicant/\n"
-                "    Silicant.exe\n"
-                "    model/\n"
-                "      model.bin\n"
-                "      config.json\n"
-                "      tokenizer.json\n"
-                "      vocabulary.txt"
-            )
-
-        preferred = [c for c in candidates if self._model_size in c.name]
-        chosen = preferred[0] if preferred else candidates[0]
-
-        if len(candidates) > 1:
-            logger.warning(
-                "Multiple model directories found — using '%s'", chosen.name
-            )
-
-        logger.info("Model directory resolved (recursive scan): %s", chosen)
-        return str(chosen)
 
     def _resolve_device(self) -> tuple[str, str]:
         """Return (device, compute_type) — prefer CUDA, fall back to CPU.
@@ -280,7 +258,7 @@ class Transcriber:
             device, compute_type = self._resolve_device()
             self._device = device
             try:
-                model_path = self._resolve_model_path()
+                model_path = str(self.find_model_dir())
             except FileNotFoundError as e:
                 logger.error("Model not found: %s", e)
                 if self.on_error:
@@ -289,7 +267,7 @@ class Transcriber:
 
             logger.info(
                 "Loading model '%s' from '%s' on %s (%s) …",
-                self._model_size, model_path, device, compute_type,
+                MODEL_ID, model_path, device, compute_type,
             )
 
             try:
@@ -298,7 +276,7 @@ class Transcriber:
                     device=device,
                     compute_type=compute_type,
                 )
-                logger.info("Model '%s' loaded on %s", self._model_size, device)
+                logger.info("Model '%s' loaded on %s", MODEL_ID, device)
 
                 # Verify GPU inference actually works — ctranslate2 may report CUDA
                 # as available even when runtime libraries (e.g. cublas64_12.dll) are
@@ -311,7 +289,7 @@ class Transcriber:
             except Exception as e:
                 logger.error(
                     "Failed to load model '%s' on %s: %s",
-                    self._model_size, device, e, exc_info=True
+                    MODEL_ID, device, e, exc_info=True
                 )
 
                 # If GPU failed (load or verification), try CPU as fallback
@@ -324,7 +302,7 @@ class Transcriber:
                             compute_type="int8",
                         )
                         self._device = "cpu"
-                        logger.info("Model '%s' loaded on CPU (fallback)", self._model_size)
+                        logger.info("Model '%s' loaded on CPU (fallback)", MODEL_ID)
                     except Exception as e2:
                         logger.error("CPU fallback also failed: %s", e2, exc_info=True)
                         self._model = None
@@ -335,13 +313,20 @@ class Transcriber:
             self._load_lock.release()
 
     # ── Streaming transcription loop ────────────────────────────────
-    async def transcribe_stream(self, audio_queue: asyncio.Queue):
+    async def transcribe_stream(
+        self, audio_queue: asyncio.Queue, session: StreamSession | None = None
+    ):
         """
         Main transcription coroutine.
 
         Continuously drains *audio_queue* (raw 16-bit PCM bytes),
-        accumulates a buffer, and periodically runs inference.
+        accumulates a buffer, and periodically runs inference until
+        *session* is stopped or discarded.
         """
+        if session is None:
+            session = StreamSession()
+        self._session = session
+
         if self._model is None:
             logger.warning("No model loaded — loading now …")
             try:
@@ -362,15 +347,13 @@ class Transcriber:
                 self.on_error("Modell nicht geladen – Neustart erforderlich", True)
             return
 
-        self._running = True
-        self._prompt_text = ""
         audio_buffer = bytearray()
         last_inference = 0.0
 
         logger.info("Transcription stream started")
 
         try:
-            while self._running:
+            while not session.stopped:
                 # Drain ALL available chunks from the queue
                 # Use a small wait for the first chunk, then non-blocking for the rest
                 try:
@@ -396,7 +379,9 @@ class Transcriber:
 
                 if should_infer:
                     last_inference = now
-                    cut_bytes = await self._run_inference(bytes(audio_buffer), is_final=False)
+                    cut_bytes = await self._run_inference(
+                        bytes(audio_buffer), is_final=False, session=session
+                    )
                     if cut_bytes > 0:
                         del audio_buffer[:cut_bytes]
 
@@ -418,26 +403,32 @@ class Transcriber:
             if drain_count > 0:
                 logger.debug("Drained %d final chunks from queue", drain_count)
 
+            if session.discarded:
+                logger.info("Recording discarded — skipping final inference")
+                audio_buffer.clear()
+
             # Final inference on remaining audio
             if len(audio_buffer) > 0:
                 n_samples = len(audio_buffer) // BYTES_PER_SAMPLE
                 duration = n_samples / SAMPLE_RATE
                 logger.info("Running final inference on %.1fs of total audio …", duration)
                 try:
-                    await self._run_inference(bytes(audio_buffer), is_final=True)
+                    await self._run_inference(
+                        bytes(audio_buffer), is_final=True, session=session
+                    )
                 except Exception as e:
                     logger.error("Final inference failed: %s", e, exc_info=True)
             self._set_status(STATUS_IDLE)
             logger.info("Transcription stream stopped")
 
-    async def _run_inference(self, pcm_bytes: bytes, is_final: bool = False) -> int:
+    async def _run_inference(
+        self, pcm_bytes: bytes, is_final: bool = False, session: StreamSession | None = None
+    ) -> int:
         """Run faster-whisper inference in a thread and emit new words.
            Returns the number of bytes that were finalized and can be removed from buffer."""
         n_samples = len(pcm_bytes) // BYTES_PER_SAMPLE
         duration = n_samples / SAMPLE_RATE
-        logger.debug(
-            "Running inference on %.1fs of audio (model: %s)", duration, self._model_size
-        )
+        logger.debug("Running inference on %.1fs of audio", duration)
         self._set_status(STATUS_PROCESSING)
 
         try:
@@ -448,6 +439,11 @@ class Transcriber:
             logger.error("Inference failed: %s", e, exc_info=True)
             if self.on_error:
                 self.on_error("Transkription fehlgeschlagen", False)
+            self._set_status(STATUS_IDLE)
+            return 0
+
+        if session is not None and session.discarded:
+            # Discarded while this inference was running — emit nothing.
             self._set_status(STATUS_IDLE)
             return 0
 
@@ -474,8 +470,8 @@ class Transcriber:
         """
         Synchronous inference (called in a thread).
 
-        Converts raw PCM to a WAV buffer, adds the previous finalized
-        text as a prompt, and feeds it to faster-whisper.
+        Converts raw PCM to a WAV buffer, feeds it to faster-whisper and
+        drops everything that was most likely never said (speech_filter.py).
 
         Returns:
             final_text: A string of the newly finalized segments
@@ -495,11 +491,14 @@ class Transcriber:
                 wf.writeframes(pcm_bytes)
             wav_io.seek(0)
 
+            # The previous text is deliberately NOT given as a prompt: with little
+            # or unclear audio Whisper simply writes the prompt a second time.
             segments, info = self._model.transcribe(
                 wav_io,
                 language=self.language,
                 beam_size=5,
-                initial_prompt=self._prompt_text if self._prompt_text else None,
+                temperature=[0.0, 0.2, 0.4],   # higher ones only produce random text
+                condition_on_previous_text=False,
                 word_timestamps=True,
                 vad_filter=True,
                 vad_parameters=dict(min_silence_duration_ms=500),
@@ -508,6 +507,16 @@ class Transcriber:
             segments_list = list(segments)
             if not segments_list:
                 return "", "", 0
+
+            if speech_filter.too_fast(segments_list, info.duration_after_vad):
+                invented = segments_list
+            else:
+                invented = [s for s in segments_list if speech_filter.is_invented(s)]
+            if invented:
+                logger.log(
+                    TRANSCRIBED, "Dropped, most likely never said (%.1fs of speech): %s",
+                    info.duration_after_vad, "".join(s.text for s in invented),
+                )
 
             final_text = ""
             partial_text = ""
@@ -518,35 +527,60 @@ class Transcriber:
 
             # If the session is ending, take ALL segments as final.
             if is_final:
-                final_text = "".join(s.text for s in segments_list)
-                cut_time = segments_list[-1].end if segments_list else 0.0
+                final_text = "".join(s.text for s in segments_list if s not in invented)
+                cut_time = segments_list[-1].end
             else:
                 # A segment is "confirmed" if there is at least SILENCE_MARGIN seconds
                 # of audio after its end. This gives Whisper time to be certain.
-                # Alternatively, if EVERY word in the segment has >= 95% confidence,
-                # we can inject it immediately.
+                # A complete sentence in which EVERY word has >= 95% confidence only
+                # needs CERTAIN_MARGIN, so that its text appears sooner.
                 SILENCE_MARGIN = 0.7  # seconds of silence required after a segment
+                CERTAIN_MARGIN = 0.3  # shorter pause that is enough for certain segments
+                PATIENCE       = 2.0  # do not wait longer than this for a missing word
+
+                # Only an unbroken run of confirmed segments from the start may be
+                # finalised: cut_time removes ALL audio up to that point.  Finalising
+                # a segment behind an unconfirmed one would delete the unconfirmed
+                # segment's audio before its text was ever emitted.
+                # Invented segments are cut out the same way, but without their text.
+                confirmed_so_far = True
+                pause_limit = audio_duration   # start of what stays in the buffer
 
                 for s in segments_list:
+                    text = "" if s in invented else s.text
                     trailing_silence = audio_duration - s.end
 
                     # Check confidence across all words in this segment
-                    is_high_confidence = False
-                    if s.words:
-                        is_high_confidence = all(w.probability >= 0.95 for w in s.words)
+                    is_high_confidence = (
+                        trailing_silence >= CERTAIN_MARGIN and self._is_certain(s)
+                    )
 
-                    if trailing_silence >= SILENCE_MARGIN or is_high_confidence:
+                    confirmed = confirmed_so_far and (
+                        trailing_silence >= SILENCE_MARGIN or is_high_confidence
+                    )
+                    # Whisper likes to guess the end of a sentence that is still being
+                    # spoken. Then speech follows that it has not written down.
+                    if confirmed and s is segments_list[-1] and trailing_silence < PATIENCE:
+                        pause = self._find_pause(pcm_bytes, s.end, audio_duration)
+                        confirmed = not self._has_speech_after(pcm_bytes, pause)
+
+                    if confirmed:
                         # This segment is firmly finalized
-                        final_text += s.text
+                        final_text += text
                         cut_time = s.end
                     else:
-                        # This segment is too fresh (and not 95% certain) — keep it as partial
-                        partial_text += s.text
+                        # This segment is too fresh (and not 95% certain), or it follows
+                        # one that is — keep it as partial until the next inference
+                        if confirmed_so_far:
+                            pause_limit = s.start
+                        confirmed_so_far = False
+                        partial_text += text
+
+                if cut_time > 0.0:
+                    cut_time = self._find_pause(pcm_bytes, cut_time, pause_limit)
 
             if final_text:
                 logger.log(TRANSCRIBED, "Finalizing: %s", final_text)
-                # Keep up to 200 chars of context for the next prompt
-                self._prompt_text = (self._prompt_text + final_text)[-200:]
 
             # round() avoids accumulated float truncation errors; clamp to buffer length
             cut_bytes = min(round(cut_time * SAMPLE_RATE) * BYTES_PER_SAMPLE, len(pcm_bytes))
@@ -560,94 +594,61 @@ class Transcriber:
             logger.error("_transcribe_audio error: %s", e, exc_info=True)
             return "", "", 0
 
-    # ── Benchmark ───────────────────────────────────────────────────
-    def run_speed_benchmark(self) -> float:
-        """Measure transcription speed on synthetic speech-like audio.
+    @staticmethod
+    def _find_pause(pcm_bytes: bytes, start: float, limit: float) -> float:
+        """Return the first quiet moment (seconds) shortly after *start*.
 
-        Generates bandlimited noise in the speech frequency range (300–3400 Hz),
-        runs inference three times on 3s clips, and returns the median RTF.
-
-        Bandlimited noise is processed more like real speech by Whisper's VAD
-        and encoder than white noise, giving a more representative measurement.
-        Using the median over three runs eliminates cold-cache outliers.
-
-        RTF < 1.0 → faster than real-time (good)
-        RTF > 1.3 → too slow for medium model → switch to small
-
-        Must only be called after load_model() has completed.
+        Whisper often reports the end of a word a little too early. Cutting
+        exactly there would leave the last syllable in the buffer, and Whisper
+        would invent a sentence for it.
         """
-        if self._model is None:
-            logger.error("run_speed_benchmark called but model is not loaded")
-            return 0.0
+        FRAME = SAMPLE_RATE // 50   # 20 ms
+        PAUSE = 8                   # frames; the gap inside a "t" or "ck" is shorter
+        first = round(start * SAMPLE_RATE)
+        last = round(min(limit, start + 0.8) * SAMPLE_RATE)
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16)[first:last].astype(np.float32)
+        count = len(samples) // FRAME
+        if count < 3:
+            return start
+        energy = (samples[:count * FRAME].reshape(count, FRAME) ** 2).mean(axis=1)
+        smooth = np.convolve(energy, np.ones(3) / 3, mode="valid")
+        quiet = smooth <= 4.0 * smooth.min() + 1.0
 
-        DURATION = 3.0   # seconds per run
-        RUNS = 5
+        # Beginning and length of every quiet passage: take the first real pause,
+        # or the longest passage if there is none
+        edges = np.flatnonzero(np.diff(np.r_[False, quiet, False].astype(np.int8)))
+        begins, lengths = edges[::2], edges[1::2] - edges[::2] + 2
+        pauses = np.flatnonzero(lengths >= PAUSE)
+        chosen = pauses[0] if len(pauses) else int(np.argmax(lengths))
+        return start + (begins[chosen] + 1.5) * FRAME / SAMPLE_RATE
 
-        rng = np.random.RandomState(42)
+    @staticmethod
+    def _has_speech_after(pcm_bytes: bytes, start: float) -> bool:
+        """True if somebody speaks (at least 0.1 s) after *start* (seconds)."""
+        samples = np.frombuffer(pcm_bytes, dtype=np.int16)[round(start * SAMPLE_RATE):]
+        return bool(get_speech_timestamps(
+            samples.astype(np.float32) / 32768.0,
+            VadOptions(min_speech_duration_ms=100, speech_pad_ms=0),
+        ))
 
-        def _make_speech_noise(seed_offset: int) -> bytes:
-            """Return DURATION seconds of bandlimited (300–3400 Hz) noise as PCM bytes."""
-            n = int(DURATION * SAMPLE_RATE)
-            noise = np.random.RandomState(42 + seed_offset).randn(n)
-            fft = np.fft.rfft(noise)
-            freqs = np.fft.rfftfreq(n, d=1.0 / SAMPLE_RATE)
-            fft[(freqs < 300) | (freqs > 3400)] = 0.0
-            bandlimited = np.fft.irfft(fft, n=n)
-            peak = np.max(np.abs(bandlimited))
-            if peak > 0:
-                bandlimited = bandlimited / peak * 32000
-            return bandlimited.astype(np.int16).tobytes()
+    @staticmethod
+    def _is_certain(segment) -> bool:
+        """True if a segment may be finalised without waiting for a pause after it.
 
-        rtf_values = []
-        for i in range(RUNS):
-            pcm_bytes = _make_speech_noise(i)
-
-            wav_io = io.BytesIO()
-            with wave.open(wav_io, "wb") as wf:
-                wf.setnchannels(1)
-                wf.setsampwidth(BYTES_PER_SAMPLE)
-                wf.setframerate(SAMPLE_RATE)
-                wf.writeframes(pcm_bytes)
-            wav_io.seek(0)
-
-            start = time.monotonic()
-            segments, _ = self._model.transcribe(
-                wav_io,
-                language=self.language,
-                beam_size=5,
-                vad_filter=False,
-            )
-            list(segments)  # materialise the generator to complete inference
-            elapsed = time.monotonic() - start
-
-            rtf = elapsed / DURATION
-            rtf_values.append(rtf)
-            logger.debug("Benchmark run %d/%d: %.1fs audio in %.2fs → RTF=%.2f", i + 1, RUNS, DURATION, elapsed, rtf)
-
-        rtf_values.sort()
-        median_rtf = rtf_values[len(rtf_values) // 2]
-        logger.info(
-            "Speed benchmark complete: runs=%s median_RTF=%.2f (model=%s)",
-            rtf_values, median_rtf, self._model_size,
-        )
-        return median_rtf
-
-    def unload_model(self) -> None:
-        """Release the loaded model from memory."""
-        import gc
-        self._model = None
-        gc.collect()
-        logger.info("Model unloaded")
-
-    def set_model_size(self, size: str) -> None:
-        """Change the target model size before load_model() is called."""
-        self._model_size = size
-        logger.info("Model size set to: %s", size)
+        High confidence alone is not enough: the model can be perfectly sure of
+        every word of a sentence that is still being spoken. Cutting there
+        produces broken joins such as "ob... ...ob".
+        """
+        text = segment.text.rstrip()
+        if not text.endswith((".", "!", "?")) or text.endswith(".."):
+            return False
+        return bool(segment.words) and all(w.probability >= 0.95 for w in segment.words)
 
     # ── Control ─────────────────────────────────────────────────────
     def stop(self):
         """Signal the transcription loop to exit."""
-        self._running = False
+        if self._session is not None:
+            self._session.stop()
 
     def _set_status(self, status: str):
         if self.on_status:
@@ -655,10 +656,6 @@ class Transcriber:
                 self.on_status(status)
             except Exception as e:
                 logger.warning("on_status callback failed: %s", e)
-
-    @property
-    def model_size(self) -> str:
-        return self._model_size
 
     @property
     def device(self) -> str:

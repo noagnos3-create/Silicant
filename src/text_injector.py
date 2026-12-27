@@ -143,6 +143,7 @@ def _send_unicode_string_dynamic(text: str, q: queue.Queue):
 
 # ── Sentinel ────────────────────────────────────────────────────────
 _STOP = object()
+_NEW_SESSION = object()
 
 
 class TextInjector:
@@ -192,13 +193,12 @@ class TextInjector:
         done.wait(timeout=15.0)
 
     def reset(self):
-        """Clear state at the start of a new recording session."""
-        try:
-            while True:
-                self._q.get_nowait()
-        except queue.Empty:
-            pass
-        self._last_char = ""
+        """Clear the spacing state at the start of a new recording session.
+
+        Runs through the queue so that text of the previous session which is
+        still waiting to be typed is completed first instead of being lost.
+        """
+        self._q.put(_NEW_SESSION)
 
     def shutdown(self):
         """Stop the worker thread cleanly on app exit."""
@@ -217,6 +217,7 @@ class TextInjector:
         Processes items from self._q one at a time:
           - str            → type the new final block at cursor
           - threading.Event → signal the event (finalize flush)
+          - _NEW_SESSION   → forget the last typed character
           - _STOP          → exit the loop
         """
         while True:
@@ -224,6 +225,10 @@ class TextInjector:
 
             if item is _STOP:
                 break
+
+            if item is _NEW_SESSION:
+                self._last_char = ""
+                continue
 
             if isinstance(item, threading.Event):
                 item.set()          # unblock finalize()
